@@ -97,6 +97,11 @@ def _trunc(text: str, limit: int) -> str:
     return text[:limit] + "\n… [truncated]"
 
 
+def _contains_term(text: str, term: str) -> bool:
+    """Match a keyword on word/symbol boundaries so 'java' never matches 'javascript'."""
+    return bool(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", text))
+
+
 def _extract_json(text: str) -> dict:
     """Robustly extract JSON from LLM output."""
     # Try direct parse
@@ -166,9 +171,9 @@ def guardrail_node(state: PipelineState) -> dict:
     except Exception:
         if any(term in q_lower for term in ["can you", "can it", "do you support", "what stack", "what languages", "what can you"]):
             category = "capability"
-        elif any(u in q_lower for u in unsupported_keywords):
+        elif any(_contains_term(q_lower, u) for u in unsupported_keywords):
             category = "off_topic"
-        elif any(re.search(r'\b' + re.escape(w) + r'\b', q_lower) for w in tech_keywords):
+        elif any(_contains_term(q_lower, w) for w in tech_keywords):
             category = "relevant"
         else:
             category = "off_topic"
@@ -293,15 +298,22 @@ def kb_answer_node(state: PipelineState) -> dict:
 # ━━━━━━━━━━━━━━━━━━  NODE 4 — TAVILY WEB SEARCH  ━━━━━━━━━━━
 
 def _fmt_tavily(raw) -> str:
-    if isinstance(raw, list):
-        parts = []
-        for r in raw:
-            if isinstance(r, dict):
-                parts.append(f"[Web] {r.get('url','')}\n{r.get('content','')}")
-            else:
-                parts.append(str(r))
-        return "\n\n".join(parts)
-    return str(raw)
+    if isinstance(raw, dict):
+        if raw.get("error"):
+            return f"Search error: {raw['error']}"
+        items = raw.get("results", [])
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return str(raw)
+
+    parts = []
+    for r in items:
+        if isinstance(r, dict):
+            parts.append(f"[Web] {r.get('url', '')}\n{r.get('content', '')}")
+        else:
+            parts.append(str(r))
+    return "\n\n".join(parts) if parts else "No search results found."
 
 
 def tavily_search_node(state: PipelineState) -> dict:
@@ -406,13 +418,17 @@ _FINAL_ANS = ChatPromptTemplate.from_messages([
 
 
 def final_answer_node(state: PipelineState) -> dict:
-    sections = []
-    if state.get("kb_context"):
-        sections.append(state["kb_context"])
-    if state.get("web_context"):
-        sections.append(state["web_context"])
-    if state.get("deep_context"):
-        sections.append(state["deep_context"])
+    # Reserve explicit budgets so full KB/Web contexts never crowd out deep_context
+    budget_map = [
+        ("KB Context", state.get("kb_context"), 1150),
+        ("Web Context", state.get("web_context"), 1150),
+        ("Deep Research", state.get("deep_context"), 2050),
+    ]
+    sections = [
+        f"### {label}\n{_trunc(content, limit)}"
+        for label, content, limit in budget_map
+        if content
+    ]
 
     ctx = "\n\n---\n\n".join(sections) or "No context found."
 

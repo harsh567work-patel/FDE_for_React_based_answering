@@ -1,0 +1,16 @@
+.git/
+.github/
+.env
+.env.*
+*.env
+.env.yaml
+env.yaml
+qdrant_db/
+knowledge_base/raw_docs/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.taste-skill/
+tests/
+*.log
