@@ -8,19 +8,26 @@ Serves static frontend assets and provides the /api/chat endpoint.
 import os
 import sys
 import time
-from typing import Optional
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from dotenv import load_dotenv
 
 # Ensure workspace is on sys.path
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
-from main import build_pipeline, vs, fast_llm, power_llm, FAST_MODEL, POWER_MODEL, KB_SCORE_THRESHOLD, WEB_SCORE_THRESHOLD
+from main import (  # noqa: E402
+    FAST_MODEL,
+    KB_SCORE_THRESHOLD,
+    POWER_MODEL,
+    WEB_SCORE_THRESHOLD,
+    build_pipeline,
+    vs,
+)
 
 load_dotenv()
 
@@ -58,10 +65,10 @@ class ChatResponse(BaseModel):
     question: str
     answer: str
     source: str
-    kb_score: Optional[int] = None
-    kb_score_detail: Optional[str] = None
-    web_score: Optional[int] = None
-    web_score_detail: Optional[str] = None
+    kb_score: int | None = None
+    kb_score_detail: str | None = None
+    web_score: int | None = None
+    web_score_detail: str | None = None
     duration: float
     timestamp: float
 

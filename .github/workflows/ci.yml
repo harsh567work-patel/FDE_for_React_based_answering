@@ -24,9 +24,15 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
-      - name: Syntax & Lint Verification
+      - name: Lint with Ruff
+        run: ruff check .
+
+      - name: Run Unit & Regression Tests
+        run: pytest -q
+
+      - name: Syntax & Compile Verification
         run: |
           python -m py_compile main.py server.py knowledge_base/vector_store.py knowledge_base/devdocs_loader.py
           echo "All Python modules compiled successfully."

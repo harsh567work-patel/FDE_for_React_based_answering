@@ -1,10 +1,12 @@
-import os
 import json
+import os
+
 import requests
 from bs4 import BeautifulSoup
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from knowledge_base.vector_store import init_vector_store, get_qdrant_client
+
+from knowledge_base.vector_store import init_vector_store
 
 DEVDOCS_INDEX_URL = "https://devdocs.io/docs.json"
 DOCS_CACHE_DIR = os.path.join(os.path.dirname(__file__), "raw_docs")
@@ -36,7 +38,7 @@ def download_docset(slug: str, manifest: dict | None = None) -> dict:
     cache_file = os.path.join(DOCS_CACHE_DIR, f"{slug.replace('~', '_')}.json")
 
     if os.path.exists(cache_file):
-        with open(cache_file, "r", encoding="utf-8") as f:
+        with open(cache_file, encoding="utf-8") as f:
             return json.load(f)
 
     if manifest is None:
