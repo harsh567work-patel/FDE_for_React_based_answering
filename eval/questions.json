@@ -1,0 +1,146 @@
+{
+  "version": "1.0",
+  "description": "Evaluation questions for FDE_for_React_based_answering knowledge base coverage (React + FastAPI).",
+  "questions": [
+    {
+      "id": "react-01",
+      "technology": "react",
+      "topic": "usememo-vs-usecallback",
+      "type": "comparison",
+      "question": "What is the difference between useMemo and useCallback with code examples?"
+    },
+    {
+      "id": "react-02",
+      "technology": "react",
+      "topic": "usestate",
+      "type": "how-to",
+      "question": "How do updater functions in useState avoid stale state when queueing multiple updates?"
+    },
+    {
+      "id": "react-03",
+      "technology": "react",
+      "topic": "useeffect",
+      "type": "debugging",
+      "question": "Why does useEffect run twice in development under StrictMode and how do cleanup functions prevent bugs?"
+    },
+    {
+      "id": "react-04",
+      "technology": "react",
+      "topic": "rules-of-hooks",
+      "type": "concept",
+      "question": "What are the Rules of Hooks and why must Hooks never be called inside conditions or loops?"
+    },
+    {
+      "id": "react-05",
+      "technology": "react",
+      "topic": "usereducer-and-usecontext",
+      "type": "how-to",
+      "question": "When should you combine useReducer with useContext instead of using multiple useState calls?"
+    },
+    {
+      "id": "react-06",
+      "technology": "react",
+      "topic": "useref",
+      "type": "comparison",
+      "question": "How does useRef differ from useState for storing mutable values and referencing DOM nodes?"
+    },
+    {
+      "id": "react-07",
+      "technology": "react",
+      "topic": "rendering-lists",
+      "type": "debugging",
+      "question": "Why does React require a unique key prop when rendering lists, and why are array indexes discouraged?"
+    },
+    {
+      "id": "react-08",
+      "technology": "react",
+      "topic": "common-components-div",
+      "type": "concept",
+      "question": "What is <div> in React/JSX and how do common DOM element props like className and ref work?"
+    },
+    {
+      "id": "react-09",
+      "technology": "react",
+      "topic": "suspense-and-lazy",
+      "type": "how-to",
+      "question": "How do Suspense and lazy work together to display a fallback while code-split components load?"
+    },
+    {
+      "id": "react-10",
+      "technology": "react",
+      "topic": "useactionstate-and-useoptimistic",
+      "type": "concept",
+      "question": "How do useActionState and useFormStatus handle form submissions and pending UI state in React 19?"
+    },
+    {
+      "id": "fastapi-01",
+      "technology": "fastapi",
+      "topic": "path-parameters",
+      "type": "how-to",
+      "question": "How to define path parameters with numeric and string validation in FastAPI?"
+    },
+    {
+      "id": "fastapi-02",
+      "technology": "fastapi",
+      "topic": "query-parameters",
+      "type": "how-to",
+      "question": "How do optional, required, and Query-validated query parameters work in FastAPI?"
+    },
+    {
+      "id": "fastapi-03",
+      "technology": "fastapi",
+      "topic": "request-body-pydantic",
+      "type": "concept",
+      "question": "How does FastAPI use Pydantic BaseModel classes to validate and document JSON request bodies?"
+    },
+    {
+      "id": "fastapi-04",
+      "technology": "fastapi",
+      "topic": "dependency-injection",
+      "type": "how-to",
+      "question": "How does Depends work for dependency injection, sub-dependencies, and yield cleanup in FastAPI?"
+    },
+    {
+      "id": "fastapi-05",
+      "technology": "fastapi",
+      "topic": "async-and-concurrency",
+      "type": "comparison",
+      "question": "When should FastAPI route handlers use async def versus regular def?"
+    },
+    {
+      "id": "fastapi-06",
+      "technology": "fastapi",
+      "topic": "error-handling",
+      "type": "how-to",
+      "question": "How do HTTPException and custom exception handlers control error responses in FastAPI?"
+    },
+    {
+      "id": "fastapi-07",
+      "technology": "fastapi",
+      "topic": "middleware-and-cors",
+      "type": "how-to",
+      "question": "How do you configure CORSMiddleware and custom HTTP middleware in FastAPI?"
+    },
+    {
+      "id": "fastapi-08",
+      "technology": "fastapi",
+      "topic": "lifespan-events",
+      "type": "how-to",
+      "question": "How do lifespan context managers replace deprecated startup and shutdown events in FastAPI?"
+    },
+    {
+      "id": "fastapi-09",
+      "technology": "fastapi",
+      "topic": "bigger-applications-apirouter",
+      "type": "how-to",
+      "question": "How do APIRouter prefixes, tags, and shared dependencies structure multi-file FastAPI apps?"
+    },
+    {
+      "id": "fastapi-10",
+      "technology": "fastapi",
+      "topic": "background-tasks-and-streaming",
+      "type": "how-to",
+      "question": "How do BackgroundTasks and StreamingResponse work for post-response work and streaming output?"
+    }
+  ]
+}
