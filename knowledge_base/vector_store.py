@@ -10,7 +10,7 @@ load_dotenv()
 
 # Embedding model (384-dimensional, fast and compact ONNX runtime < 200MB RAM)
 EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-COLLECTION_NAME = "fullstack_devdocs"
+COLLECTION_NAME = os.getenv("QDRANT_COLLECTION", "fullstack_devdocs_v2")
 VECTOR_SIZE = 384
 
 _embeddings = None
