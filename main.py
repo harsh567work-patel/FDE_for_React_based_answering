@@ -34,14 +34,17 @@ POWER_MODEL  = os.getenv("POWER_MODEL",  "openai/gpt-oss-120b")
 
 KB_SCORE_THRESHOLD  = 7        # ≥ 7 → answer from KB directly
 WEB_SCORE_THRESHOLD = 6        # ≥ 6 → answer from KB + web
-KB_TOP_K            = 5        # chunks retrieved from Qdrant
+KB_TOP_K            = 6        # diverse chunks passed to answer LLM
+KB_CANDIDATE_K      = 16       # candidate pool fetched from Qdrant
 
-MAX_KB_CTX    = 3500           # chars sent to answer LLM
+MAX_KB_CTX    = 5600           # chars sent to answer LLM (preserves all 6 source headers + URLs)
+MAX_CHUNK_CTX = 820            # per-chunk body cap so later sources aren't truncated
 MAX_WEB_CTX   = 3500
 MAX_DEEP_CTX  = 4500
 
 ALLOWED_DOMAINS = (
-    "React, FastAPI, Python, JavaScript, TypeScript, HTML, CSS, REST APIs, and Git"
+    "React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML, CSS, "
+    "Express, Node.js, PostgreSQL, Git, and REST APIs"
 )
 
 # ━━━━━━━━━━━━━━━━━━━━━━━  STATE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -97,6 +100,44 @@ def _trunc(text: str, limit: int) -> str:
     return text[:limit] + "\n… [truncated]"
 
 
+def _clean_answer(text: str, fallback_urls: list[str] | None = None) -> str:
+    """Strip model-emitted 【...】 citation tokens and guarantee a clean Sources footer."""
+    extracted_urls: list[str] = []
+
+    def _strip_marker(match: re.Match) -> str:
+        inner = match.group(0)
+        for u in re.findall(r"https?://[^\s】]+", inner):
+            clean_u = u.rstrip(".,;)")
+            if clean_u not in extracted_urls:
+                extracted_urls.append(clean_u)
+        return ""
+
+    cleaned = re.sub(r"【[^】]*】", _strip_marker, text)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned).strip()
+
+    has_sources_section = bool(re.search(r"(?im)^(?:#{1,4}\s*|\*{2})?sources?(?:\*{2})?:?", cleaned))
+    if not has_sources_section:
+        urls = extracted_urls or [u for u in (fallback_urls or []) if u]
+        deduped = list(dict.fromkeys(urls))
+        if deduped:
+            bullets = "\n".join(f"- {u}" for u in deduped)
+            cleaned = f"{cleaned}\n\n**Sources**\n{bullets}"
+    return cleaned
+
+
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "between", "by", "can", "do",
+    "does", "for", "from", "how", "in", "instead", "into", "is", "it", "of",
+    "on", "or", "should", "that", "the", "this", "to", "use", "using", "vs",
+    "what", "when", "where", "which", "why", "with", "work", "works", "you",
+})
+
+
+def _tokenize(text: str) -> set[str]:
+    """Extract normalized alphanumeric/underscore tokens excluding filler stopwords."""
+    return {t for t in re.findall(r"[a-z0-9_]+", text.lower()) if t not in _STOPWORDS}
+
+
 def _contains_term(text: str, term: str) -> bool:
     """Match a keyword on word/symbol boundaries so 'java' never matches 'javascript'."""
     return bool(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", text))
@@ -125,13 +166,13 @@ _GUARD_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You are the intake gatekeeper for a specialized developer assistant.\n\n"
      "OUR STRICTLY SUPPORTED TECH STACK (AND NOTHING ELSE):\n"
-     "- React (Components, Hooks, JSX, Virtual DOM, State, Props)\n"
-     "- FastAPI (Endpoints, Pydantic, Dependencies, Async Python)\n"
-     "- Core Full-Stack Web: Python, JavaScript, TypeScript, HTML tags (e.g. <div>, <span>), CSS, REST APIs, and Git.\n\n"
+     "- Frontend: React 19.3 (react.dev), HTML, CSS, JavaScript, TypeScript\n"
+     "- Backend & Data: FastAPI 0.168.5, Pydantic 2.14.4, Python 3.15.3, Express 5.3.0, Node.js 26.15.1, PostgreSQL 19.0\n"
+     "- Tooling & Protocols: Git 2.98.0 and REST APIs / HTTP\n\n"
      "ANY OTHER LANGUAGE OR TOPIC (Java, C, C++, C#, Go, Rust, PHP, Ruby, Swift, non-tech) IS STRICTLY OUT OF BOUNDS.\n\n"
      "CLASSIFY INTO EXACTLY ONE WORD:\n"
      "- capability: Questions asking what technologies this assistant supports, or asking if it can answer a specific language (e.g. 'can it answer java', 'what do you support?', 'can you answer react?').\n"
-     "- relevant: Questions strictly about React, FastAPI, Python, JavaScript, TypeScript, HTML tags (e.g. 'what is a div function', 'how to center a div'), CSS, REST APIs, or Git.\n"
+     "- relevant: Questions strictly about React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML tags (e.g. 'what is a div function', 'how to center a div'), CSS, Express, Node.js, PostgreSQL, REST APIs/HTTP, or Git.\n"
      "- off_topic: ANY question about technologies outside our stack (e.g. Java, C, C++, Go, Rust) OR non-programming topics.\n\n"
      "Reply ONLY with one word: capability, relevant, or off_topic."),
     ("human", "{q}"),
@@ -139,12 +180,12 @@ _GUARD_PROMPT = ChatPromptTemplate.from_messages([
 
 _CAPABILITY_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
-     "You are DevCopilot, a specialized developer assistant strictly limited to React and FastAPI.\n\n"
+     "You are DevCopilot, a specialized developer assistant backed by verified official documentation across our full-stack scope.\n\n"
      "RULES:\n"
-     "1. Our ONLY supported stack is: React, FastAPI, Python, JavaScript, TypeScript, HTML, CSS, REST APIs, and Git.\n"
+     "1. Our ONLY supported stack is: React (19.3), FastAPI (0.168.5), Pydantic (2.14.4), Python (3.15.3), JavaScript, TypeScript (6.0), HTML, CSS, Express (5.3.0), Node.js (26.15.1), PostgreSQL (19.0), Git (2.98.0), and REST APIs/HTTP.\n"
      "2. We DO NOT support Java, C, C++, C#, Go, Rust, PHP, Ruby, Kotlin, Swift, or other external ecosystems.\n"
-     "3. If the user asks if you support a technology OUTSIDE our stack (e.g. Java), clearly say: 'No, I do not answer questions about [tech]. I am strictly specialized for React and FastAPI (along with Python, JavaScript, TypeScript, HTML, CSS, REST APIs, and Git).'\n"
-     "4. If the user asks if you support a technology INSIDE our stack (e.g. React, FastAPI, Python), clearly say: 'Yes, I support [tech]!' and give 2 quick examples.\n"
+     "3. If the user asks if you support a technology OUTSIDE our stack (e.g. Java), clearly say: 'No, I do not answer questions about [tech]. I am strictly specialized for React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML, CSS, Express, Node.js, PostgreSQL, Git, and REST APIs.'\n"
+     "4. If the user asks if you support a technology INSIDE our stack (e.g. React, FastAPI, Python, PostgreSQL), clearly say: 'Yes, I support [tech]!' and give 2 quick examples.\n"
      "5. Keep the response under 90 words. Be direct, polite, and concise."),
     ("human", "{q}"),
 ])
@@ -158,7 +199,8 @@ def guardrail_node(state: PipelineState) -> dict:
     tech_keywords = [
         "div", "span", "react", "fastapi", "python", "javascript", "typescript",
         "html", "css", "usememo", "usecallback", "useeffect", "usestate", "hook",
-        "component", "pydantic", "endpoint", "rest api", "git"
+        "component", "pydantic", "endpoint", "rest api", "http", "cors", "git",
+        "express", "node", "nodejs", "postgresql", "postgres", "sql", "mvcc"
     ]
     unsupported_keywords = [
         "java", "c++", "c#", "golang", "rust", "php", "ruby", "swift", "kotlin", "cobol"
@@ -183,8 +225,9 @@ def guardrail_node(state: PipelineState) -> dict:
             ans = (_CAPABILITY_PROMPT | fast_llm() | StrOutputParser()).invoke({"q": q})
         except Exception:
             ans = (
-                "I am strictly specialized for **React** and **FastAPI** full-stack development "
-                "(including Python, JavaScript, TypeScript, HTML/CSS, REST APIs, and Git). "
+                "I am strictly specialized for full-stack web engineering: **React**, **FastAPI**, **Pydantic**, "
+                "**Python**, **JavaScript**, **TypeScript**, **HTML/CSS**, **Express**, **Node.js**, "
+                "**PostgreSQL**, **Git**, and **REST APIs**. "
                 "I do not answer questions about external ecosystems like Java, C++, or Go."
             )
         return {
@@ -200,8 +243,8 @@ def guardrail_node(state: PipelineState) -> dict:
         "is_relevant": False,
         "answer": (
             "⛔ This question is outside my supported tech stack. I do not answer questions about external or non-supported topics. "
-            "My scope is strictly limited to **React** and **FastAPI** full-stack documentation "
-            "(including Python, JavaScript, TypeScript, HTML/CSS, REST APIs, and Git)."
+            "My scope is strictly limited to official full-stack web documentation: **React**, **FastAPI**, **Pydantic**, "
+            "**Python**, **JavaScript**, **TypeScript**, **HTML/CSS**, **Express**, **Node.js**, **PostgreSQL**, **Git**, and **REST APIs**."
         ),
         "source": "guardrail",
     }
@@ -210,24 +253,23 @@ def guardrail_node(state: PipelineState) -> dict:
 # ━━━━━━━━━━━━━━━━━━━━━  NODE 2 — KB SEARCH  ━━━━━━━━━━━━━━━━
 
 def kb_search_node(state: PipelineState) -> dict:
-    results = vs().similarity_search_with_score(state["question"], k=KB_TOP_K)
+    results = vs().similarity_search_with_score(state["question"], k=KB_CANDIDATE_K)
 
     if not results:
         return {"kb_context": "", "kb_score": 0, "kb_score_detail": "No chunks found"}
 
-    q_tokens = set(state["question"].lower().split())
+    q_tokens = _tokenize(state["question"]) or set(re.findall(r"[a-z0-9_]+", state["question"].lower()))
     scored = []
 
     for doc, sim in results:
-        # keyword overlap
-        d_tokens = set(doc.page_content.lower().split())
+        d_tokens = set(re.findall(r"[a-z0-9_]+", doc.page_content.lower()))
         kw = len(q_tokens & d_tokens) / max(len(q_tokens), 1)
-        # content density (penalise very short chunks)
         density = min(len(doc.page_content) / 500, 1.0)
-        # composite
         comp = sim * 0.65 + kw * 0.20 + density * 0.15
         scored.append({
             "doc": doc,
+            "tokens": d_tokens,
+            "base_url": doc.metadata.get("url", "").split("#")[0],
             "sim": round(sim, 4),
             "kw": round(kw, 4),
             "density": round(density, 2),
@@ -236,7 +278,32 @@ def kb_search_node(state: PipelineState) -> dict:
 
     scored.sort(key=lambda x: x["composite"], reverse=True)
 
-    # final score from top-3 composites → 1-10
+    # Diversity + multi-entity selection: cap at 2 chunks per base URL when possible
+    # and reward covering query tokens not yet represented in selected chunks.
+    selected: list[dict] = []
+    remaining = list(scored)
+    covered_tokens: set[str] = set()
+    url_counts: dict[str, int] = {}
+
+    while remaining and len(selected) < KB_TOP_K:
+        eligible = [c for c in remaining if not c["base_url"] or url_counts.get(c["base_url"], 0) < 2]
+        pool = eligible if eligible else remaining
+        uncovered = q_tokens - covered_tokens
+
+        def _rank_key(c: dict) -> float:
+            if not uncovered:
+                return c["composite"]
+            new_hits = len(uncovered & c["tokens"]) / len(q_tokens)
+            return c["composite"] + 0.15 * new_hits
+
+        best = max(pool, key=_rank_key)
+        selected.append(best)
+        remaining.remove(best)
+        covered_tokens |= best["tokens"]
+        if best["base_url"]:
+            url_counts[best["base_url"]] = url_counts.get(best["base_url"], 0) + 1
+
+    # final score from top-3 scored composites → 1-10
     top3 = scored[:3]
     avg = sum(s["composite"] for s in top3) / len(top3)
     final = max(1, min(10, round(avg * 12)))
@@ -244,23 +311,29 @@ def kb_search_node(state: PipelineState) -> dict:
     # detail string
     detail_lines = [f"avg_composite={avg:.3f} → score={final}/10"]
     for i, s in enumerate(top3, 1):
+        meta = s["doc"].metadata
+        tech_label = f"{meta.get('technology', '')} {meta.get('version', '')}".strip()
         detail_lines.append(
             f"  #{i}  sim={s['sim']}  kw={s['kw']}  den={s['density']}  "
-            f"comp={s['composite']}  [{s['doc'].metadata.get('technology','')}]"
+            f"comp={s['composite']}  [{tech_label}]"
         )
     detail = "\n".join(detail_lines)
 
-    # build context with source attribution
+    # build context with official source attribution and per-chunk body budget
     parts = []
-    for i, s in enumerate(scored[:KB_TOP_K], 1):
+    for i, s in enumerate(selected, 1):
         d = s["doc"]
         tech = d.metadata.get("technology", "?")
-        path = d.metadata.get("path", "")
-        url  = d.metadata.get("url", "")
+        version = d.metadata.get("version", "")
+        section = d.metadata.get("section") or d.metadata.get("path", "")
+        tier = d.metadata.get("tier", "")
+        url = d.metadata.get("url", "")
+        ver_str = f" v{version}" if version else ""
+        tier_str = f" (Tier {tier})" if tier else ""
         parts.append(
-            f"[KB Source {i}] {tech} — {path}  (relevance: {s['composite']})\n"
+            f"[KB Source {i}] {tech}{ver_str} — {section}{tier_str}  (relevance: {s['composite']})\n"
             f"URL: {url}\n"
-            f"{d.page_content}"
+            f"{_trunc(d.page_content, MAX_CHUNK_CTX)}"
         )
 
     return {
@@ -272,27 +345,36 @@ def kb_search_node(state: PipelineState) -> dict:
 
 # ━━━━━━━━━━━━━━━━━━━  NODE 3 — KB DIRECT ANSWER  ━━━━━━━━━━━
 
+_BASE_ANS_RULES = (
+    "You are a concise enterprise documentation assistant backed by verified official documentation across our full-stack scope "
+    "(React 19.3, FastAPI 0.168.5, Pydantic 2.14.4, Python 3.15.3, JavaScript, TypeScript 6.0, HTML, CSS, Express 5.3.0, Node.js 26.15.1, PostgreSQL 19.0, Git 2.98.0, and REST APIs/HTTP).\n"
+    "• Focus strictly on this supported full-stack scope. Do NOT discuss unrelated languages (e.g. C, C++, R, Java, Go, Rust).\n"
+    "• Ground EVERY statement, parameter name, and code example strictly in the provided Context. "
+    "If any part of the question is missing from the Context—including an unstated internal 'why' mechanism or parameter name not shown in Context—explicitly write 'Not found in the retrieved sources.' for that part and NEVER invent it from memory.\n"
+    "• Keep the answer body concise and under 210 words (excluding the Sources section).\n"
+    "• When asked about 'div' or 'div function', clarify that <div> is an HTML/React built-in layout element, not a mathematical function.\n"
+    "• COMPARISON QUERIES ONLY: Only when the user explicitly asks to compare, differentiate, or contrast items (e.g. 'difference', 'vs', 'differentiate', 'compare'), include a compact 3–4 row Markdown table (every row starting and ending with '|'). Do NOT output tables for how-to, single-topic, or debugging questions.\n"
+    "• CITATIONS: Write plain prose without 【...】 markers. Always end with a '**Sources**' bullet list citing EVERY source you used with its exact https:// URL copied verbatim from the Context headers.\n"
+    "• Do NOT fabricate information."
+)
+
 _KB_ANS = ChatPromptTemplate.from_messages([
-    ("system",
-     "You are a concise enterprise documentation assistant specialized strictly in React and FastAPI.\n"
-     "• Focus strictly on React, FastAPI, and web development. Do NOT discuss unrelated languages (e.g. C, C++, R, Java).\n"
-     "• Be direct, concise, and under 250 words to conserve tokens.\n"
-     "• When asked about 'div' or 'div function', clarify that <div> is an HTML/React layout container element, not a mathematical function.\n"
-     "• COMPARISON / VS / DIFFERENTIATE QUERIES: Whenever comparing technologies, functions, or concepts, "
-     "structure the comparison as a clean, complete Markdown table with clear column headers "
-     "(e.g., | Feature | Item A | Item B |) and 3-5 rows. Ensure every row starts and ends with a '|'.\n"
-     "• At the end list every KB Source you used (number + URL).\n"
-     "• Do NOT fabricate information."),
+    ("system", _BASE_ANS_RULES),
     ("human", "Q: {q}\n\nContext:\n{ctx}"),
 ])
 
 
+def _extract_context_urls(ctx: str) -> list[str]:
+    return list(dict.fromkeys(re.findall(r"(?m)^URL:\s*(https?://\S+)", ctx)))
+
+
 def kb_answer_node(state: PipelineState) -> dict:
-    answer = (_KB_ANS | power_llm() | StrOutputParser()).invoke({
+    ctx = state["kb_context"]
+    raw = (_KB_ANS | power_llm() | StrOutputParser()).invoke({
         "q": state["question"],
-        "ctx": state["kb_context"],
+        "ctx": ctx,
     })
-    return {"answer": answer, "source": "knowledge_base"}
+    return {"answer": _clean_answer(raw, _extract_context_urls(ctx)), "source": "knowledge_base"}
 
 
 # ━━━━━━━━━━━━━━━━━━  NODE 4 — TAVILY WEB SEARCH  ━━━━━━━━━━━
@@ -355,33 +437,26 @@ def web_evaluate_node(state: PipelineState) -> dict:
 # ━━━━━━━━━━━━━━━  NODE 6 — WEB-AUGMENTED ANSWER  ━━━━━━━━━━━
 
 _WEB_ANS = ChatPromptTemplate.from_messages([
-    ("system",
-     "You are a concise enterprise documentation assistant specialized strictly in React and FastAPI.\n"
-     "• Focus strictly on React, FastAPI, and web development. Do NOT discuss unrelated languages (e.g. C, C++, R, Java).\n"
-     "• Be direct, concise, and under 250 words to conserve tokens.\n"
-     "• When asked about 'div' or 'div function', clarify that <div> is an HTML/React layout container element, not a mathematical function.\n"
-     "• COMPARISON / VS / DIFFERENTIATE QUERIES: Whenever comparing technologies, functions, or concepts, "
-     "structure the comparison as a clean, complete Markdown table with clear column headers "
-     "(e.g., | Feature | Item A | Item B |) and 3-5 rows. Ensure every row starts and ends with a '|'.\n"
-     "• At the end list ALL sources used (KB Source # + URL, Web URLs).\n"
-     "• Do NOT fabricate information."),
+    ("system", _BASE_ANS_RULES),
     ("human", "Q: {q}\n\nKB Context:\n{kb}\n\nWeb Context:\n{web}"),
 ])
 
 
 def web_answer_node(state: PipelineState) -> dict:
-    answer = (_WEB_ANS | power_llm() | StrOutputParser()).invoke({
+    kb = state.get("kb_context", "— none —")
+    web = state.get("web_context", "— none —")
+    raw = (_WEB_ANS | power_llm() | StrOutputParser()).invoke({
         "q": state["question"],
-        "kb": state.get("kb_context", "— none —"),
-        "web": state.get("web_context", "— none —"),
+        "kb": kb,
+        "web": web,
     })
-    return {"answer": answer, "source": "kb_and_web"}
+    return {"answer": _clean_answer(raw, _extract_context_urls(kb)), "source": "kb_and_web"}
 
 
 # ━━━━━━━━━━━━━━━━  NODE 7 — DEEP RESEARCH  ━━━━━━━━━━━━━━━━━
 
 _REFINE = ChatPromptTemplate.from_messages([
-    ("system", "Rewrite into a precise technical search query focusing strictly on web/React/FastAPI. Reply with ONLY the query."),
+    ("system", "Rewrite into a precise technical search query focusing strictly on our supported full-stack web technologies. Reply with ONLY the query."),
     ("human", "{q}"),
 ])
 
@@ -403,16 +478,7 @@ def deep_research_node(state: PipelineState) -> dict:
 # ━━━━━━━━━━━━━━━━━━  NODE 8 — FINAL ANSWER  ━━━━━━━━━━━━━━━━
 
 _FINAL_ANS = ChatPromptTemplate.from_messages([
-    ("system",
-     "You are a concise enterprise documentation assistant specialized strictly in React and FastAPI.\n"
-     "• Focus strictly on React, FastAPI, and web development. Do NOT discuss unrelated languages (e.g. C, C++, R, Java).\n"
-     "• Be direct, concise, and under 250 words to conserve tokens.\n"
-     "• When asked about 'div' or 'div function', clarify that <div> is an HTML/React layout container element, not a mathematical function.\n"
-     "• COMPARISON / VS / DIFFERENTIATE QUERIES: Whenever comparing technologies, functions, or concepts, "
-     "structure the comparison as a clean, complete Markdown table with clear column headers "
-     "(e.g., | Feature | Item A | Item B |) and 3-5 rows. Ensure every row starts and ends with a '|'.\n"
-     "• At the end list ALL sources (KB Source # + URL, Web URLs).\n"
-     "• Do NOT fabricate information."),
+    ("system", _BASE_ANS_RULES),
     ("human", "Q: {q}\n\nAll Context:\n{ctx}"),
 ])
 
@@ -432,11 +498,11 @@ def final_answer_node(state: PipelineState) -> dict:
 
     ctx = "\n\n---\n\n".join(sections) or "No context found."
 
-    answer = (_FINAL_ANS | power_llm() | StrOutputParser()).invoke({
+    raw = (_FINAL_ANS | power_llm() | StrOutputParser()).invoke({
         "q": state["question"],
         "ctx": _trunc(ctx, MAX_DEEP_CTX),
     })
-    return {"answer": answer, "source": "deep_research"}
+    return {"answer": _clean_answer(raw, _extract_context_urls(ctx)), "source": "deep_research"}
 
 
 # ━━━━━━━━━━━━━━━━━━━━━  ROUTING  ━━━━━━━━━━━━━━━━━━━━━━━━━━━

@@ -20,6 +20,7 @@ WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
+from knowledge_base.vector_store import COLLECTION_NAME  # noqa: E402
 from main import (  # noqa: E402
     FAST_MODEL,
     KB_SCORE_THRESHOLD,
@@ -81,8 +82,22 @@ def get_status():
         "power_model": POWER_MODEL,
         "kb_threshold": KB_SCORE_THRESHOLD,
         "web_threshold": WEB_SCORE_THRESHOLD,
-        "collection": "fullstack_devdocs",
-        "catalog": ["React", "FastAPI", "Python", "JavaScript", "TypeScript", "HTML", "CSS", "REST APIs", "Git"]
+        "collection": COLLECTION_NAME,
+        "catalog": [
+            "React",
+            "FastAPI",
+            "Pydantic",
+            "Python",
+            "JavaScript",
+            "TypeScript",
+            "HTML",
+            "CSS",
+            "Express",
+            "Node.js",
+            "PostgreSQL",
+            "Git",
+            "REST APIs",
+        ],
     }
 
 @app.post("/api/chat", response_model=ChatResponse)
