@@ -10,10 +10,12 @@ POWER → openai/gpt-oss-120b   answer generation only
 NONE  → KB scoring             deterministic — zero LLM calls
 """
 
+import concurrent.futures
 import json
 import os
 import re
 import time
+from collections.abc import Iterator
 from typing import TypedDict
 
 from dotenv import load_dotenv
@@ -32,8 +34,12 @@ load_dotenv()
 FAST_MODEL   = os.getenv("FAST_MODEL",   "qwen/qwen3.8-27b")
 POWER_MODEL  = os.getenv("POWER_MODEL",  "openai/gpt-oss-120b")
 SUFFICIENCY_CHECK = os.getenv("SUFFICIENCY_CHECK", "false").strip().lower() in {"1", "true", "yes", "on"}
+FAST_PATH_ROUTING = os.getenv("FAST_PATH_ROUTING", "true").strip().lower() in {"1", "true", "yes", "on"}
+ENABLE_ANSWER_CACHE = os.getenv("ENABLE_ANSWER_CACHE", "true").strip().lower() in {"1", "true", "yes", "on"}
+DEEP_PATH_TIMEOUT_S = float(os.getenv("DEEP_PATH_TIMEOUT_S", "15.0"))
 
-KB_SCORE_THRESHOLD  = 7        # ≥ 7 → answer from KB directly
+KB_SCORE_THRESHOLD  = 7        # ≥ 7 → strong KB score
+MIN_FAST_KW         = float(os.getenv("MIN_FAST_KW", "0.50"))  # lexical guard against single-keyword traps
 WEB_SCORE_THRESHOLD = 6        # ≥ 6 → answer from KB + web
 KB_TOP_K            = 6        # diverse chunks passed to answer LLM
 KB_CANDIDATE_K      = 16       # candidate pool fetched from Qdrant
@@ -42,6 +48,22 @@ MAX_KB_CTX    = 5600           # chars sent to answer LLM (preserves all 6 sourc
 MAX_CHUNK_CTX = 820            # per-chunk body cap so later sources aren't truncated
 MAX_WEB_CTX   = 3500
 MAX_DEEP_CTX  = 4500
+
+PINNED_VERSIONS: dict[str, str] = {
+    "react": "19.3",
+    "fastapi": "0.168.5",
+    "pydantic": "2.14.4",
+    "python": "3.15.3",
+    "typescript": "6.0",
+    "express": "5.3.0",
+    "nodejs": "26.15.1",
+    "postgresql": "19.0",
+    "git": "2.98.0",
+    "javascript": "es2026",
+    "html": "living",
+    "css": "living",
+    "rest": "rfc9110",
+}
 
 OFFICIAL_DOMAINS = [
     "react.dev",
@@ -79,6 +101,7 @@ class PipelineState(TypedDict):
     is_relevant: bool
     kb_context: str            # formatted KB chunks (with source info)
     kb_score: int              # deterministic 1-10
+    kb_top_kw: float           # top chunk lexical token match ratio (0.0-1.0)
     kb_score_detail: str       # human-readable breakdown
     web_context: str           # formatted web results
     web_score: int             # checklist-based 1-10
@@ -86,8 +109,12 @@ class PipelineState(TypedDict):
     deep_context: str          # deep-research results
     supported_parts: list[dict]
     unanswered_parts: list[str]
+    timed_out_parts: list[str]
     verified_context: str
     sufficiency_detail: str
+    deep_deadline: float
+    route_tier: str            # "fast" | "deep" | "cache" | "guardrail"
+    cache_hit: bool
     answer: str
     source: str                # pipeline path label
 
@@ -253,6 +280,159 @@ def _verify_quote_in_chunk(
     return norm_quote in _norm_ws(chunks[idx]["body"])
 
 
+# ━━━━━━━━━━━━━━  FAST/DEEP ROUTING + LANG/VERSION CACHE  ━━━━
+
+_TECH_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("react", ("react", "usememo", "usecallback", "useeffect", "usestate", "useref", "usereducer", "usecontext", "useactionstate", "useformstatus", "jsx", "tsx", "suspense", "fibernode")),
+    ("fastapi", ("fastapi", "apirouter", "depends", "httpexception", "backgroundtasks", "streamingresponse", "lifespan", "starlette", "uvicorn")),
+    ("pydantic", ("pydantic", "basemodel", "field_validator", "model_validator", "typeadapter")),
+    ("python", ("python", "asyncio", "taskgroup", "asynccontextmanager", "cpython", "pytest", "pip")),
+    ("typescript", ("typescript", "tsconfig", "interface", "keyof")),
+    ("javascript", ("javascript", "ecmascript", "promise", "closure")),
+    ("express", ("express", "expressjs", "router")),
+    ("nodejs", ("node.js", "nodejs", "node", "npm")),
+    ("postgresql", ("postgresql", "postgres", "psql", "mvcc", "btree", "gin")),
+    ("git", ("git", "rebase", "cherry-pick", "worktree")),
+    ("html", ("html", "div", "span")),
+    ("css", ("css", "flexbox", "grid")),
+    ("rest", ("rest api", "http", "cors", "status code")),
+)
+
+_MULTIPART_RE = re.compile(
+    r"\b(?:compare|differentiate|difference\s+between|vs\.?|versus|both|respectively)\b"
+    r"|\b(?:and\s+(?:how|what|why|when|where|which|does|do|can|is|are|should|what's)|also|in\s+addition|plus)\b",
+    re.IGNORECASE,
+)
+
+# Cache bucketed strictly by (language_key, version_key) -> list of entries
+_ANSWER_CACHE: dict[tuple[str, str], list[dict]] = {}
+
+
+def clear_answer_cache() -> None:
+    """Clear the in-memory verified answer cache."""
+    _ANSWER_CACHE.clear()
+
+
+def _detect_technologies(question: str) -> list[str]:
+    ql = question.lower()
+    hits = [tech for tech, kws in _TECH_SIGNATURES if any(_contains_term(ql, kw) for kw in kws)]
+    return hits
+
+
+def _detect_lang_and_version(question: str, kb_context: str = "") -> tuple[str, str]:
+    """Infer canonical (language, version) key so stale versions/other languages never collide."""
+    ql = question.lower()
+    techs = _detect_technologies(question)
+    if not techs and kb_context:
+        kl = kb_context.lower()
+        techs = [t for t in PINNED_VERSIONS if _contains_term(kl, t)]
+    lang_key = "+".join(sorted(dict.fromkeys(techs))) if techs else "general"
+
+    # Extract explicit version from question (e.g. "React 18", "Python 3.12", "Pydantic v1", "Express 5")
+    ver_matches = re.findall(
+        r"\b(?:react|fastapi|pydantic|python|typescript|express|node(?:\.js|js)?|postgres(?:ql)?|git)\s+v?(\d+(?:\.\d+){0,2})\b",
+        ql,
+    )
+    if not ver_matches:
+        ver_matches = re.findall(r"\bv(\d+(?:\.\d+){1,2})\b", ql)
+    if ver_matches:
+        version_key = "+".join(ver_matches)
+    elif techs:
+        version_key = "+".join(PINNED_VERSIONS.get(t, "latest") for t in sorted(dict.fromkeys(techs)))
+    else:
+        version_key = "latest"
+    return lang_key, version_key
+
+
+def _cache_norm_question(question: str) -> str:
+    return re.sub(r"[^\w\s]", " ", question.lower()).strip()
+
+
+def lookup_cached_answer(question: str) -> dict | None:
+    """Return a cached verified result only when language, version, and meaning closely match."""
+    if not ENABLE_ANSWER_CACHE:
+        return None
+    bucket_key = _detect_lang_and_version(question)
+    entries = _ANSWER_CACHE.get(bucket_key)
+    if not entries:
+        return None
+
+    norm_q = _cache_norm_question(question)
+    q_tokens = _tokenize(question) or set(norm_q.split())
+    best_entry = None
+    best_sim = 0.0
+
+    for entry in entries:
+        if entry["norm_q"] == norm_q:
+            return {**entry["result"], "cache_hit": True, "route_tier": "cache"}
+        if not q_tokens or not entry["tokens"]:
+            continue
+        union = q_tokens | entry["tokens"]
+        sim = len(q_tokens & entry["tokens"]) / len(union) if union else 0.0
+        if sim >= 0.85 and sim > best_sim:
+            best_sim = sim
+            best_entry = entry
+
+    if best_entry is not None:
+        return {**best_entry["result"], "cache_hit": True, "route_tier": "cache"}
+    return None
+
+
+def store_cached_answer(question: str, result: dict) -> None:
+    """Cache only completely verified, non-error answers keyed by (language, version)."""
+    if not ENABLE_ANSWER_CACHE:
+        return
+    src = result.get("source", "")
+    ans = (result.get("answer") or "").strip()
+    if not ans or src in {"error", "guardrail", "capability", "sufficiency_refusal", "partial_sufficiency"}:
+        return
+    if result.get("unanswered_parts") or result.get("timed_out_parts"):
+        return
+
+    bucket_key = _detect_lang_and_version(question, result.get("kb_context", ""))
+    norm_q = _cache_norm_question(question)
+    tokens = _tokenize(question) or set(norm_q.split())
+    bucket = _ANSWER_CACHE.setdefault(bucket_key, [])
+    for existing in bucket:
+        if existing["norm_q"] == norm_q:
+            existing["result"] = dict(result)
+            return
+    bucket.append({"norm_q": norm_q, "tokens": tokens, "result": dict(result)})
+
+
+def _is_multi_part_question(question: str) -> bool:
+    """Simple deterministic rules for detecting compound or multi-part questions."""
+    q = question.strip()
+    if q.count("?") > 1:
+        return True
+    if ";" in q and len([c for c in q.split(";") if c.strip()]) > 1:
+        return True
+    if _MULTIPART_RE.search(q):
+        return True
+    # Only count distinct non-overlapping ecosystem groups so "Python asyncio" or "React JSX" stays single-topic
+    techs = set(_detect_technologies(q))
+    if "python" in techs and ("fastapi" in techs or "pydantic" in techs):
+        techs.discard("python")
+    if "javascript" in techs and ("react" in techs or "nodejs" in techs or "express" in techs):
+        techs.discard("javascript")
+    if "nodejs" in techs and "express" in techs:
+        techs.discard("nodejs")
+    if len(techs) > 1:
+        return True
+    return len(q.split()) > 22
+
+
+def _should_use_fast_path(state: PipelineState) -> bool:
+    """Use fast path when retrieval is strong/well-matched and question is single-part."""
+    if not FAST_PATH_ROUTING:
+        return False
+    if state.get("kb_score", 0) < KB_SCORE_THRESHOLD:
+        return False
+    if state.get("kb_top_kw", 0.0) < MIN_FAST_KW:
+        return False
+    return not _is_multi_part_question(state["question"])
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━━  NODE 1 — GUARDRAIL  ━━━━━━━━━━━━━━
 
 _GUARD_PROMPT = ChatPromptTemplate.from_messages([
@@ -302,19 +482,31 @@ def guardrail_node(state: PipelineState) -> dict:
         "java", "c++", "c#", "golang", "rust", "php", "ruby", "swift", "kotlin", "cobol"
     ]
 
-    try:
-        category = (_GUARD_PROMPT | fast_llm() | StrOutputParser()).invoke(
-            {"q": q}
-        ).strip().lower()
-    except Exception:
-        if any(term in q_lower for term in ["can you", "can it", "do you support", "what stack", "what languages", "what can you"]):
-            category = "capability"
-        elif any(_contains_term(q_lower, u) for u in unsupported_keywords):
-            category = "off_topic"
-        elif any(_contains_term(q_lower, w) for w in tech_keywords):
-            category = "relevant"
-        else:
-            category = "off_topic"
+    # Fast deterministic gate BEFORE LLM call to avoid paying model latency on clear queries
+    has_capability_phrase = any(
+        term in q_lower for term in ["can you", "can it", "do you support", "what stack", "what languages", "what can you"]
+    )
+    has_unsupported = any(_contains_term(q_lower, u) for u in unsupported_keywords)
+    has_supported = any(_contains_term(q_lower, w) for w in tech_keywords)
+
+    if has_supported and not has_capability_phrase and not has_unsupported:
+        category = "relevant"
+    elif has_unsupported and not has_capability_phrase and not has_supported:
+        category = "off_topic"
+    else:
+        try:
+            category = (_GUARD_PROMPT | fast_llm() | StrOutputParser()).invoke(
+                {"q": q}
+            ).strip().lower()
+        except Exception:
+            if has_capability_phrase:
+                category = "capability"
+            elif has_unsupported:
+                category = "off_topic"
+            elif has_supported:
+                category = "relevant"
+            else:
+                category = "off_topic"
 
     if "capability" in category:
         try:
@@ -352,7 +544,7 @@ def kb_search_node(state: PipelineState) -> dict:
     results = vs().similarity_search_with_score(state["question"], k=KB_CANDIDATE_K)
 
     if not results:
-        return {"kb_context": "", "kb_score": 0, "kb_score_detail": "No chunks found"}
+        return {"kb_context": "", "kb_score": 0, "kb_top_kw": 0.0, "kb_score_detail": "No chunks found"}
 
     q_tokens = _tokenize(state["question"]) or set(re.findall(r"[a-z0-9_]+", state["question"].lower()))
     scored = []
@@ -435,6 +627,7 @@ def kb_search_node(state: PipelineState) -> dict:
     return {
         "kb_context": _trunc("\n\n---\n\n".join(parts), MAX_KB_CTX),
         "kb_score": final,
+        "kb_top_kw": max((s["kw"] for s in top3), default=0.0),
         "kb_score_detail": detail,
     }
 
@@ -470,7 +663,11 @@ def kb_answer_node(state: PipelineState) -> dict:
         "q": state["question"],
         "ctx": ctx,
     })
-    return {"answer": _clean_answer(raw, _extract_context_urls(ctx)), "source": "knowledge_base"}
+    return {
+        "answer": _clean_answer(raw, _extract_context_urls(ctx)),
+        "source": "knowledge_base",
+        "route_tier": "fast",
+    }
 
 
 # ━━━━━━━━━━━━━━━━━━  NODE 4 — TAVILY WEB SEARCH  ━━━━━━━━━━━
@@ -646,6 +843,18 @@ _SUFFICIENCY_ANS = ChatPromptTemplate.from_messages([
 ])
 
 
+_PARTIAL_STREAM_ANS = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a concise enterprise documentation assistant.\n"
+     "• Answer ONLY the Supported Parts listed below using the Verified Context, and cite every used URL verbatim under **Sources**.\n"
+     "• Do NOT mention, preview, or refuse any other parts of the user's question (they are handled in another step).\n"
+     "• Do NOT fill gaps from model memory, write plain prose without 【...】 markers, and stay under 160 words excluding Sources."),
+    ("human",
+     "Supported Parts to Answer Now:\n{supported}\n\n"
+     "Verified Context:\n{ctx}"),
+])
+
+
 def _format_verified_block(label_prefix: str, chunk_num: int, chunk: dict[str, str]) -> str:
     return f"[{label_prefix} {chunk_num}]\nURL: {chunk['url']}\n{chunk['body']}"
 
@@ -696,6 +905,7 @@ def _grade_parts_against_context(
             return [], list(expected_parts), []
         return supported, unanswered, blocks
 
+    # Web grading mode: ensure every expected missing part is accounted for
     by_norm_part = {
         _norm_ws(str(it.get("part") or "")).lower(): it
         for it in items
@@ -725,12 +935,16 @@ def _grade_parts_against_context(
 def kb_sufficiency_node(state: PipelineState) -> dict:
     kb_ctx = state.get("kb_context", "")
     q = state["question"]
+    deadline = state.get("deep_deadline") or (time.monotonic() + DEEP_PATH_TIMEOUT_S)
     if not kb_ctx.strip():
         return {
             "supported_parts": [],
             "unanswered_parts": [q],
+            "timed_out_parts": [],
             "verified_context": "",
             "sufficiency_detail": "KB empty → 0/1 supported",
+            "deep_deadline": deadline,
+            "route_tier": "deep",
         }
 
     raw = (_KB_SUFFICIENCY_PROMPT | fast_llm() | StrOutputParser()).invoke({"q": q, "ctx": kb_ctx})
@@ -743,25 +957,61 @@ def kb_sufficiency_node(state: PipelineState) -> dict:
     return {
         "supported_parts": supported,
         "unanswered_parts": unanswered,
+        "timed_out_parts": [],
         "verified_context": "\n\n---\n\n".join(blocks),
         "sufficiency_detail": detail,
+        "deep_deadline": deadline,
+        "route_tier": "deep",
     }
 
 
+def _search_single_official_part(tool, part: str) -> tuple[str, list[dict]]:
+    try:
+        raw = tool.invoke(part)
+    except Exception:
+        return part, []
+    items = raw.get("results", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    return part, items
+
+
 def official_tavily_search_node(state: PipelineState) -> dict:
-    missing = state.get("unanswered_parts") or [state["question"]]
+    missing = list((state.get("unanswered_parts") or [state["question"]])[:4])
     tool = official_tavily_tool()
     seen_urls: set[str] = set()
     parts: list[str] = []
     idx = 1
 
-    for part in missing[:4]:
+    deadline = state.get("deep_deadline")
+    remaining = (deadline - time.monotonic()) if deadline else DEEP_PATH_TIMEOUT_S
+    if remaining <= 0:
+        return {"web_context": "", "timed_out_parts": missing}
+
+    completed_parts: set[str] = set()
+    timed_out_parts: list[str] = []
+    results_by_part: dict[str, list[dict]] = {}
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(missing)))
+    try:
+        future_map = {pool.submit(_search_single_official_part, tool, part): part for part in missing}
         try:
-            raw = tool.invoke(part)
-        except Exception:
-            continue
-        items = raw.get("results", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-        for r in items:
+            for fut in concurrent.futures.as_completed(future_map, timeout=max(0.05, remaining)):
+                part = future_map[fut]
+                try:
+                    _, items = fut.result()
+                except Exception:
+                    items = []
+                results_by_part[part] = items
+                completed_parts.add(part)
+        except concurrent.futures.TimeoutError:
+            for fut, part in future_map.items():
+                if part not in completed_parts:
+                    fut.cancel()
+                    timed_out_parts.append(part)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    for part in missing:
+        for r in results_by_part.get(part, []):
             if not isinstance(r, dict):
                 continue
             url = (r.get("url") or "").strip()
@@ -776,52 +1026,97 @@ def official_tavily_search_node(state: PipelineState) -> dict:
             idx += 1
 
     web_ctx = _trunc("\n\n---\n\n".join(parts), MAX_KB_CTX) if parts else ""
-    return {"web_context": web_ctx}
+    return {"web_context": web_ctx, "timed_out_parts": timed_out_parts}
 
 
 def web_sufficiency_node(state: PipelineState) -> dict:
-    missing = state.get("unanswered_parts") or [state["question"]]
+    missing = list(state.get("unanswered_parts") or [state["question"]])
+    timed_out = list(state.get("timed_out_parts") or [])
     web_ctx = state.get("web_context", "")
     prev_supported = list(state.get("supported_parts") or [])
     prev_blocks = [state["verified_context"]] if state.get("verified_context") else []
 
-    if not web_ctx.strip():
-        detail = f"{state.get('sufficiency_detail', '')} | Official Web empty → 0/{len(missing)} added"
+    deadline = state.get("deep_deadline")
+    if deadline and (deadline - time.monotonic()) <= 0 and timed_out and not web_ctx.strip():
+        detail = f"{state.get('sufficiency_detail', '')} | Timed out ({len(timed_out)} unverified)"
         return {
             "supported_parts": prev_supported,
             "unanswered_parts": missing,
+            "timed_out_parts": timed_out,
             "sufficiency_detail": detail.strip(" |"),
         }
 
-    parts_text = "\n".join(f"- {p}" for p in missing)
+    if not web_ctx.strip():
+        suffix = f"Timed out ({len(timed_out)} unverified)" if timed_out else f"Official Web empty → 0/{len(missing)} added"
+        detail = f"{state.get('sufficiency_detail', '')} | {suffix}"
+        return {
+            "supported_parts": prev_supported,
+            "unanswered_parts": missing,
+            "timed_out_parts": timed_out,
+            "sufficiency_detail": detail.strip(" |"),
+        }
+
+    if deadline and (deadline - time.monotonic()) <= 0:
+        still_timed_out = list(dict.fromkeys(timed_out + missing))
+        detail = f"{state.get('sufficiency_detail', '')} | Timed out before web grading ({len(still_timed_out)} unverified)"
+        return {
+            "supported_parts": prev_supported,
+            "unanswered_parts": missing,
+            "timed_out_parts": still_timed_out,
+            "sufficiency_detail": detail.strip(" |"),
+        }
+
+    parts_to_grade = [p for p in missing if p not in timed_out] or missing
+    parts_text = "\n".join(f"- {p}" for p in parts_to_grade)
     raw = (_WEB_SUFFICIENCY_PROMPT | fast_llm() | StrOutputParser()).invoke({
         "parts": parts_text,
         "ctx": web_ctx,
     })
 
     web_sup, still_missing, web_blocks = _grade_parts_against_context(
-        raw, web_ctx, "Web Source", expected_parts=missing, allow_split=False
+        raw, web_ctx, "Web Source", expected_parts=parts_to_grade, allow_split=False
     )
+    all_unanswered = list(dict.fromkeys(still_missing + [p for p in missing if p in timed_out]))
     all_supported = prev_supported + web_sup
     all_blocks = prev_blocks + web_blocks
-    detail = f"{state.get('sufficiency_detail', '')} | Official Web: +{len(web_sup)}/{len(missing)} verified"
+    timeout_note = f" (timeout: {len(timed_out)} unverified)" if timed_out else ""
+    detail = f"{state.get('sufficiency_detail', '')} | Official Web: +{len(web_sup)}/{len(missing)} verified{timeout_note}"
     return {
         "supported_parts": all_supported,
-        "unanswered_parts": still_missing,
+        "unanswered_parts": all_unanswered,
+        "timed_out_parts": timed_out,
         "verified_context": "\n\n---\n\n".join(all_blocks),
         "sufficiency_detail": detail.strip(" |"),
     }
 
 
+def _format_unanswered_lines(unanswered: list[str], timed_out: set[str]) -> str:
+    return "\n".join(
+        f"- {p}: timed out — still unverified (I couldn't find this in the official docs within the time limit)"
+        if p in timed_out
+        else f"- {p}: I couldn't find this in the official docs"
+        for p in unanswered
+    )
+
+
 def sufficiency_answer_node(state: PipelineState) -> dict:
     supported = state.get("supported_parts") or []
     unanswered = state.get("unanswered_parts") or []
+    timed_out = set(state.get("timed_out_parts") or [])
     verified_ctx = state.get("verified_context", "")
 
     if not supported:
+        if timed_out:
+            details = "\n".join(f"- {p}: timed out (still unverified; I couldn't find this in the official docs within the time limit)" for p in unanswered)
+            return {
+                "answer": f"Deep verification timed out before external docs could be checked.\n\n**Unverified Parts**\n{details}",
+                "source": "sufficiency_refusal",
+                "route_tier": state.get("route_tier", "deep"),
+            }
         return {
             "answer": "I couldn't find this in the official docs.",
             "source": "sufficiency_refusal",
+            "route_tier": state.get("route_tier", "deep"),
         }
 
     sup_lines = "\n".join(
@@ -838,8 +1133,8 @@ def sufficiency_answer_node(state: PipelineState) -> dict:
     })
     ans = _clean_answer(raw, [p["url"] for p in supported])
 
-    if unanswered and "couldn't find this in the official docs" not in ans.lower():
-        refusal_lines = "\n".join(f"- {p}: I couldn't find this in the official docs" for p in unanswered)
+    if unanswered and ("couldn't find this in the official docs" not in ans.lower() or timed_out):
+        refusal_lines = _format_unanswered_lines(unanswered, timed_out)
         ans = f"{ans}\n\n**Unanswered Parts**\n{refusal_lines}"
 
     used_web = any(p["source"].startswith("Web Source") for p in supported)
@@ -847,7 +1142,7 @@ def sufficiency_answer_node(state: PipelineState) -> dict:
         src = "kb_and_web" if used_web else "partial_sufficiency"
     else:
         src = "kb_and_web" if used_web else "knowledge_base"
-    return {"answer": ans, "source": src}
+    return {"answer": ans, "source": src, "route_tier": state.get("route_tier", "deep")}
 
 
 # ━━━━━━━━━━━━━━━━━━━━━  ROUTING  ━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -858,6 +1153,8 @@ def route_guardrail(state: PipelineState) -> str:
 
 def route_kb(state: PipelineState) -> str:
     if SUFFICIENCY_CHECK:
+        if _should_use_fast_path(state):
+            return "kb_answer"
         return "kb_sufficiency"
     return "kb_answer" if state.get("kb_score", 0) >= KB_SCORE_THRESHOLD else "tavily_search"
 
@@ -938,14 +1235,154 @@ _LABELS = {
 }
 
 
+def stream_ask(question: str, use_cache: bool = True) -> Iterator[tuple[str, object]]:
+    """
+    Stream progress, tokens, and final state.
+    Fast path: retrieve -> relevance rule -> stream KB answer.
+    Deep path: grade KB -> stream any KB-supported part early -> announce search progress ->
+               parallel official search + grade within DEEP_PATH_TIMEOUT_S -> stream addendum or refusal.
+    """
+    if use_cache:
+        cached = lookup_cached_answer(question)
+        if cached is not None:
+            yield ("status", "💾 Cache Hit (language + version verified)")
+            yield ("token", cached["answer"])
+            yield ("done", cached)
+            return
+
+    state: PipelineState = {"question": question}  # type: ignore[typeddict-item]
+    g_res = guardrail_node(state)
+    state.update(g_res)
+    if not state.get("is_relevant"):
+        state["route_tier"] = "guardrail"
+        yield ("token", state.get("answer", ""))
+        yield ("done", dict(state))
+        return
+
+    kb_res = kb_search_node(state)
+    state.update(kb_res)
+    next_node = route_kb(state)
+
+    if next_node == "kb_answer":
+        state["route_tier"] = "fast"
+        yield ("status", f"⚡ Fast Path (KB {state.get('kb_score', 0)}/10, single-topic match)")
+        buf: list[str] = []
+        for chunk in (_KB_ANS | power_llm() | StrOutputParser()).stream(
+            {"q": question, "ctx": state["kb_context"]}
+        ):
+            buf.append(chunk)
+            yield ("token", chunk)
+        final_ans = _clean_answer("".join(buf), _extract_context_urls(state["kb_context"]))
+        state.update({"answer": final_ans, "source": "knowledge_base"})
+        if use_cache:
+            store_cached_answer(question, dict(state))
+        yield ("done", dict(state))
+        return
+
+    if not SUFFICIENCY_CHECK:
+        yield ("status", "🌐 Standard Web Fallback")
+        state.update(tavily_search_node(state))
+        state.update(web_evaluate_node(state))
+        if route_web(state) == "web_answer":
+            state.update(web_answer_node(state))
+        else:
+            state.update(deep_research_node(state))
+            state.update(final_answer_node(state))
+        yield ("token", state.get("answer", ""))
+        if use_cache:
+            store_cached_answer(question, dict(state))
+        yield ("done", dict(state))
+        return
+
+    # Deep path with early useful output + live progress
+    state["route_tier"] = "deep"
+    yield ("status", f"🔎 Deep Path (KB {state.get('kb_score', 0)}/10 → grading parts)")
+    state.update(kb_sufficiency_node(state))
+    kb_sup = list(state.get("supported_parts") or [])
+    missing = list(state.get("unanswered_parts") or [])
+
+    if not missing and kb_sup:
+        sup_lines = "\n".join(f"- {p['part']} (supported by {p['source']}, URL: {p['url']})" for p in kb_sup)
+        buf = []
+        for chunk in (_SUFFICIENCY_ANS | power_llm() | StrOutputParser()).stream({
+            "q": question,
+            "supported": sup_lines,
+            "unsupported": "— none —",
+            "ctx": state.get("verified_context", ""),
+        }):
+            buf.append(chunk)
+            yield ("token", chunk)
+        final_ans = _clean_answer("".join(buf), [p["url"] for p in kb_sup])
+        state.update({"answer": final_ans, "source": "knowledge_base"})
+        if use_cache:
+            store_cached_answer(question, dict(state))
+        yield ("done", dict(state))
+        return
+
+    # Stream verified KB parts early before starting external search
+    early_text = ""
+    if kb_sup:
+        sup_lines = "\n".join(f"- {p['part']} (supported by {p['source']}, URL: {p['url']})" for p in kb_sup)
+        early_buf: list[str] = []
+        for chunk in (_PARTIAL_STREAM_ANS | power_llm() | StrOutputParser()).stream({
+            "supported": sup_lines,
+            "ctx": state.get("verified_context", ""),
+        }):
+            early_buf.append(chunk)
+            yield ("token", chunk)
+        early_text = _clean_answer("".join(early_buf), [p["url"] for p in kb_sup])
+
+    topic_preview = "; ".join(missing[:2])
+    progress_msg = f"\n\nChecking official docs & GitHub issues for: {topic_preview}…\n\n"
+    yield ("status", progress_msg.strip())
+    yield ("token", progress_msg)
+
+    state.update(official_tavily_search_node(state))
+    state.update(web_sufficiency_node(state))
+
+    web_only_sup = [p for p in (state.get("supported_parts") or []) if p not in kb_sup]
+    still_missing = list(state.get("unanswered_parts") or [])
+    timed_out = set(state.get("timed_out_parts") or [])
+
+    if not kb_sup and not web_only_sup:
+        refusal = sufficiency_answer_node(state)
+        state.update(refusal)
+        yield ("token", state["answer"])
+        yield ("done", dict(state))
+        return
+
+    followup_parts: list[str] = []
+    if web_only_sup:
+        web_lines = "\n".join(f"- {p['part']} (supported by {p['source']}, URL: {p['url']})" for p in web_only_sup)
+        web_raw = (_PARTIAL_STREAM_ANS | power_llm() | StrOutputParser()).invoke({
+            "supported": web_lines,
+            "ctx": state.get("verified_context", ""),
+        })
+        followup_ans = _clean_answer(web_raw, [p["url"] for p in web_only_sup])
+        followup_parts.append(followup_ans)
+        yield ("token", followup_ans)
+
+    if still_missing:
+        refusal_block = "**Unanswered Parts**\n" + _format_unanswered_lines(still_missing, timed_out)
+        prefix = "\n\n" if followup_parts else ""
+        followup_parts.append(refusal_block)
+        yield ("token", prefix + refusal_block)
+
+    combined_ans = "\n\n".join(part for part in [early_text, *followup_parts] if part)
+    used_web = bool(web_only_sup)
+    src = ("kb_and_web" if used_web else "partial_sufficiency") if still_missing else ("kb_and_web" if used_web else "knowledge_base")
+    state.update({"answer": combined_ans, "source": src})
+    if use_cache:
+        store_cached_answer(question, dict(state))
+    yield ("done", dict(state))
+
+
 def main():
     print("=" * 60)
     print("  Full-Stack Documentation Engine  v2")
     print(f"  Fast: {FAST_MODEL}  |  Power: {POWER_MODEL}")
     print("=" * 60)
     print("Type 'quit' to stop.\n")
-
-    pipeline = build_pipeline()
 
     while True:
         try:
@@ -960,11 +1397,21 @@ def main():
             break
 
         t0 = time.time()
-        result = pipeline.invoke({"question": q})
+        result: dict = {}
+        print("─" * 60)
+        for kind, payload in stream_ask(q):
+            if kind == "status":
+                print(f"[{payload}]", flush=True)
+            elif kind == "token":
+                print(payload, end="", flush=True)
+            elif kind == "done":
+                result = payload  # type: ignore[assignment]
+        print("\n" + "─" * 60)
         elapsed = time.time() - t0
 
         src = result.get("source", "?")
-        print(f"\n  Route     : {_LABELS.get(src, src)}")
+        tier = result.get("route_tier", "?")
+        print(f"\n  Route     : {_LABELS.get(src, src)}  ({tier} path)")
         print(f"  Time      : {elapsed:.1f}s")
 
         if result.get("kb_score"):
@@ -979,10 +1426,6 @@ def main():
                   f"{'✅ Good' if result['web_score'] >= WEB_SCORE_THRESHOLD else '→ Deep Research'}")
         if result.get("web_score_detail"):
             print(f"    {result['web_score_detail']}")
-
-        print("─" * 60)
-        print(result.get("answer", "No answer generated."))
-        print("─" * 60)
 
 
 if __name__ == "__main__":

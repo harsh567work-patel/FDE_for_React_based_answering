@@ -1,6 +1,7 @@
 """Unit tests for SUFFICIENCY_CHECK pipeline gating, quote verification, and refusals."""
 
 import json
+import time
 
 from langchain_core.documents import Document
 from langchain_core.runnables import RunnableLambda
@@ -302,6 +303,7 @@ def test_sufficiency_made_up_quote_rejected_by_verifier(monkeypatch):
 
 def test_sufficiency_invalid_json_treated_as_unanswered(monkeypatch):
     monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
+    monkeypatch.setattr(main, "FAST_PATH_ROUTING", False)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     class _EmptyTavily:
@@ -315,7 +317,7 @@ def test_sufficiency_invalid_json_treated_as_unanswered(monkeypatch):
             txt = prompt_val.to_string()
             if "intake gatekeeper" in txt:
                 return "relevant"
-            return '{"parts": [{"part": "broken", "chunk": 1, "quote":'
+            return '{"parts": [{"part": "broken", "chunk": 1, "quote":'  # invalid truncated JSON
 
         return RunnableLambda(_call)
 
@@ -351,3 +353,194 @@ def test_sufficiency_flag_off_keeps_legacy_routing(monkeypatch):
     res = main.build_pipeline().invoke({"question": "What is useMemo?"})
     assert res["source"] == "knowledge_base"
     assert "Legacy KB answer." in res["answer"]
+
+
+def test_fast_path_skips_grader_for_simple_well_covered_query(monkeypatch):
+    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
+    monkeypatch.setattr(main, "FAST_PATH_ROUTING", True)
+    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
+
+    def _forbid_grader():
+        raise AssertionError("fast_llm grader should be skipped on the fast path")
+
+    monkeypatch.setattr(main, "fast_llm", _forbid_grader)
+    monkeypatch.setattr(
+        main,
+        "power_llm",
+        lambda: RunnableLambda(lambda _: "Fast path answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
+    )
+
+    res = main.build_pipeline().invoke({"question": "What is useMemo?"})
+    assert res["route_tier"] == "fast"
+    assert res["source"] == "knowledge_base"
+    assert "Fast path answer." in res["answer"]
+
+
+def test_parallel_official_search_runs_subqueries_concurrently(monkeypatch):
+    import threading
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    class _SlowTavily:
+        def invoke(self, query):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.08)
+            with lock:
+                active -= 1
+            return {
+                "results": [
+                    {
+                        "url": f"https://react.dev/reference/{query.split()[0].lower()}",
+                        "content": f"Official docs for {query}",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda: _SlowTavily())
+    monkeypatch.setattr(main, "DEEP_PATH_TIMEOUT_S", 5.0)
+    res = main.official_tavily_search_node({
+        "question": "Part A and Part B",
+        "unanswered_parts": ["Hooks rules", "Server Actions"],
+        "deep_deadline": time.monotonic() + 5.0,
+    })
+    assert max_active == 2
+    assert res["timed_out_parts"] == []
+    assert "[Web Source 1]" in res["web_context"]
+    assert "[Web Source 2]" in res["web_context"]
+
+
+def test_deep_path_timeout_returns_verified_kb_part_and_marks_unverified(monkeypatch):
+    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
+    monkeypatch.setattr(main, "DEEP_PATH_TIMEOUT_S", 0.08)
+    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
+
+    class _HangingTavily:
+        def invoke(self, query):
+            time.sleep(0.6)
+            return {"results": [{"url": "https://react.dev/late", "content": "Late answer"}]}
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda: _HangingTavily())
+
+    def _fast():
+        def _call(prompt_val):
+            return json.dumps({
+                "parts": [
+                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"},
+                    {"part": "Undocumented cancellation edge case?", "chunk": None, "quote": None},
+                ]
+            })
+
+        return RunnableLambda(_call)
+
+    monkeypatch.setattr(main, "fast_llm", _fast)
+    monkeypatch.setattr(
+        main,
+        "power_llm",
+        lambda: RunnableLambda(lambda _: "useMemo caches calculation results.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
+    )
+
+    res = main.build_pipeline().invoke({"question": "What does useMemo cache and what is the cancellation edge case?"})
+    assert res["source"] == "partial_sufficiency"
+    assert res["timed_out_parts"] == ["Undocumented cancellation edge case?"]
+    assert "timed out" in res["answer"].lower()
+    assert "still unverified" in res["answer"].lower()
+
+
+def test_answer_cache_keyed_by_language_and_version():
+    main.clear_answer_cache()
+    try:
+        main.store_cached_answer(
+            "What does useMemo cache in React?",
+            {
+                "answer": "React 19.3 useMemo answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo",
+                "source": "knowledge_base",
+                "kb_context": "[KB Source 1] React v19.3",
+                "unanswered_parts": [],
+                "timed_out_parts": [],
+            },
+        )
+        # Same language + default version hits cache
+        hit = main.lookup_cached_answer("What does useMemo cache in React?")
+        assert hit is not None
+        assert hit["cache_hit"] is True
+        assert "React 19.3" in hit["answer"]
+
+        # Different explicit version must NOT reuse React 19.3 entry
+        assert main.lookup_cached_answer("What does useMemo cache in React 18?") is None
+        # Different language must NOT collide
+        assert main.lookup_cached_answer("What does lru_cache cache in Python?") is None
+    finally:
+        main.clear_answer_cache()
+
+
+def test_stream_ask_emits_partial_kb_before_external_search(monkeypatch):
+    main.clear_answer_cache()
+    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
+    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
+
+    search_started_at_event = None
+    events: list[tuple[str, object]] = []
+
+    class _FakeTavily:
+        def invoke(self, query):
+            nonlocal search_started_at_event
+            search_started_at_event = len(events)
+            return {
+                "results": [
+                    {
+                        "url": "https://react.dev/reference/rules/rules-of-hooks",
+                        "content": "Don't call Hooks inside loops or conditions.",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda: _FakeTavily())
+
+    def _fast():
+        def _call(prompt_val):
+            txt = prompt_val.to_string()
+            if "[Web Source" in txt:
+                return json.dumps({
+                    "parts": [
+                        {
+                            "part": "Can Hooks run inside loops?",
+                            "chunk": 1,
+                            "quote": "Don't call Hooks inside loops or conditions.",
+                        }
+                    ]
+                })
+            return json.dumps({
+                "parts": [
+                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"},
+                    {"part": "Can Hooks run inside loops?", "chunk": None, "quote": None},
+                ]
+            })
+
+        return RunnableLambda(_call)
+
+    monkeypatch.setattr(main, "fast_llm", _fast)
+    monkeypatch.setattr(
+        main,
+        "power_llm",
+        lambda: RunnableLambda(lambda _: "Verified response.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
+    )
+
+    try:
+        for ev in main.stream_ask("What does useMemo cache and can Hooks run inside loops?", use_cache=False):
+            events.append(ev)
+
+        token_stream = [p for k, p in events if k == "token"]
+        joined = "".join(str(t) for t in token_stream)
+        assert "Verified response." in joined
+        assert "Checking official docs & GitHub issues" in joined
+        # Early KB answer token must be emitted BEFORE Tavily web search executes
+        early_token_idx = next(i for i, (k, p) in enumerate(events) if k == "token" and "Verified response." in str(p))
+        assert search_started_at_event is not None
+        assert early_token_idx < search_started_at_event
+    finally:
+        main.clear_answer_cache()
