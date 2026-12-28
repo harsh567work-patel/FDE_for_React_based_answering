@@ -291,9 +291,12 @@ def guardrail_node(state: PipelineState) -> dict:
     # Fast heuristic checks for immediate classification to minimize LLM token overhead
     tech_keywords = [
         "div", "span", "react", "fastapi", "python", "javascript", "typescript",
-        "html", "css", "usememo", "usecallback", "useeffect", "usestate", "hook",
-        "component", "pydantic", "endpoint", "rest api", "http", "cors", "git",
-        "express", "node", "nodejs", "postgresql", "postgres", "sql", "mvcc"
+        "html", "css", "usememo", "usecallback", "useeffect", "usestate", "useactionstate",
+        "useformstatus", "useref", "usereducer", "usecontext", "suspense", "lazy", "hook",
+        "component", "pydantic", "basemodel", "endpoint", "depends", "apirouter",
+        "httpexception", "backgroundtasks", "streamingresponse", "lifespan", "asynccontextmanager",
+        "rest api", "http", "cors", "middleware", "git", "express", "node", "nodejs",
+        "postgresql", "postgres", "sql", "mvcc", "asyncio", "taskgroup"
     ]
     unsupported_keywords = [
         "java", "c++", "c#", "golang", "rust", "php", "ruby", "swift", "kotlin", "cobol"
@@ -603,6 +606,250 @@ def final_answer_node(state: PipelineState) -> dict:
     return {"answer": _clean_answer(raw, _extract_context_urls(ctx)), "source": "deep_research"}
 
 
+# ━━━━━━━━━━━━━━━━━  SUFFICIENCY CHECK NODES  ━━━━━━━━━━━━━━━━━
+
+_KB_SUFFICIENCY_PROMPT = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a strict documentation evidence grader.\n"
+     "Split the user question into at most 4 distinct sub-parts. For comparisons ('A vs B', 'how do A and B differ'), "
+     "emit separate parts for A and B rather than adding a redundant 'what are the differences' meta-part.\n"
+     "For each part, check ONLY the provided Context and return the 1-based [KB Source N] chunk number and an EXACT verbatim "
+     "quote copied character-for-character from that chunk that answers the part, or null if not supported.\n"
+     "Reply ONLY with valid JSON matching this schema:\n"
+     '{{"parts": [{{"part": "<sub-question>", "chunk": <int or null>, "quote": "<exact substring or null>"}}]}}'),
+    ("human", "Question: {q}\n\nContext:\n{ctx}"),
+])
+
+_WEB_SUFFICIENCY_PROMPT = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a strict documentation evidence grader.\n"
+     "Evaluate each listed unanswered question part against ONLY the provided [Web Source N] Context.\n"
+     "For each part, return the 1-based [Web Source N] chunk number and an EXACT verbatim quote copied character-for-character "
+     "from that chunk that answers the part, or null if not supported.\n"
+     "Keep the exact same parts in the same order. Reply ONLY with valid JSON:\n"
+     '{{"parts": [{{"part": "<exact part>", "chunk": <int or null>, "quote": "<exact substring or null>"}}]}}'),
+    ("human", "Parts:\n{parts}\n\nContext:\n{ctx}"),
+])
+
+_SUFFICIENCY_ANS = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a concise enterprise documentation assistant.\n"
+     "• Answer ONLY the Supported Parts strictly from the Verified Context below. Cite every used URL verbatim under **Sources**.\n"
+     "• For EVERY item in Unsupported Parts, state literally: \"I couldn't find this in the official docs\".\n"
+     "• Do NOT fill gaps from model memory, do NOT speculate, and write plain prose without 【...】 markers.\n"
+     "• Keep answers concise (under 210 words excluding Sources). Use a compact Markdown table ONLY for explicit comparisons."),
+    ("human",
+     "Question: {q}\n\n"
+     "Supported Parts:\n{supported}\n\n"
+     "Unsupported Parts:\n{unsupported}\n\n"
+     "Verified Context:\n{ctx}"),
+])
+
+
+def _format_verified_block(label_prefix: str, chunk_num: int, chunk: dict[str, str]) -> str:
+    return f"[{label_prefix} {chunk_num}]\nURL: {chunk['url']}\n{chunk['body']}"
+
+
+def _grade_parts_against_context(
+    raw_llm_output: str,
+    ctx: str,
+    label_prefix: str,
+    expected_parts: list[str],
+    allow_split: bool,
+) -> tuple[list[dict], list[str], list[str]]:
+    """Parse nested grader JSON and verify each quote verbatim in its numbered chunk."""
+    parsed = _parse_nested_json(raw_llm_output)
+    chunks = _extract_numbered_chunks(ctx, label_prefix)
+    items = parsed.get("parts") if isinstance(parsed, dict) else None
+
+    if not isinstance(items, list) or not items:
+        return [], list(expected_parts), []
+
+    supported: list[dict] = []
+    unanswered: list[str] = []
+    blocks: list[str] = []
+    seen_blocks: set[tuple[str, int]] = set()
+
+    if allow_split:
+        for item in items[:4]:
+            if not isinstance(item, dict):
+                continue
+            part_text = str(item.get("part") or "").strip()
+            if not part_text:
+                continue
+            chunk_raw = item.get("chunk")
+            quote = item.get("quote")
+            if _verify_quote_in_chunk(quote, chunk_raw, chunks):
+                idx = int(chunk_raw)
+                supported.append({
+                    "part": part_text,
+                    "source": f"{label_prefix} {idx}",
+                    "url": chunks[idx]["url"],
+                    "quote": quote.strip(),
+                })
+                if (label_prefix, idx) not in seen_blocks:
+                    seen_blocks.add((label_prefix, idx))
+                    blocks.append(_format_verified_block(label_prefix, idx, chunks[idx]))
+            else:
+                unanswered.append(part_text)
+        if not supported and not unanswered:
+            return [], list(expected_parts), []
+        return supported, unanswered, blocks
+
+    by_norm_part = {
+        _norm_ws(str(it.get("part") or "")).lower(): it
+        for it in items
+        if isinstance(it, dict) and str(it.get("part") or "").strip()
+    }
+    for pos, part_text in enumerate(expected_parts):
+        item = by_norm_part.get(_norm_ws(part_text).lower())
+        if item is None and pos < len(items) and isinstance(items[pos], dict):
+            item = items[pos]
+        if item and _verify_quote_in_chunk(item.get("quote"), item.get("chunk"), chunks):
+            idx = int(item["chunk"])
+            supported.append({
+                "part": part_text,
+                "source": f"{label_prefix} {idx}",
+                "url": chunks[idx]["url"],
+                "quote": item["quote"].strip(),
+            })
+            if (label_prefix, idx) not in seen_blocks:
+                seen_blocks.add((label_prefix, idx))
+                blocks.append(_format_verified_block(label_prefix, idx, chunks[idx]))
+        else:
+            unanswered.append(part_text)
+
+    return supported, unanswered, blocks
+
+
+def kb_sufficiency_node(state: PipelineState) -> dict:
+    kb_ctx = state.get("kb_context", "")
+    q = state["question"]
+    if not kb_ctx.strip():
+        return {
+            "supported_parts": [],
+            "unanswered_parts": [q],
+            "verified_context": "",
+            "sufficiency_detail": "KB empty → 0/1 supported",
+        }
+
+    raw = (_KB_SUFFICIENCY_PROMPT | fast_llm() | StrOutputParser()).invoke({"q": q, "ctx": kb_ctx})
+
+    supported, unanswered, blocks = _grade_parts_against_context(
+        raw, kb_ctx, "KB Source", expected_parts=[q], allow_split=True
+    )
+    total = len(supported) + len(unanswered)
+    detail = f"KB sufficiency: {len(supported)}/{total} parts verified"
+    return {
+        "supported_parts": supported,
+        "unanswered_parts": unanswered,
+        "verified_context": "\n\n---\n\n".join(blocks),
+        "sufficiency_detail": detail,
+    }
+
+
+def official_tavily_search_node(state: PipelineState) -> dict:
+    missing = state.get("unanswered_parts") or [state["question"]]
+    tool = official_tavily_tool()
+    seen_urls: set[str] = set()
+    parts: list[str] = []
+    idx = 1
+
+    for part in missing[:4]:
+        try:
+            raw = tool.invoke(part)
+        except Exception:
+            continue
+        items = raw.get("results", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        for r in items:
+            if not isinstance(r, dict):
+                continue
+            url = (r.get("url") or "").strip()
+            content = (r.get("content") or "").strip()
+            if not url or not content or url in seen_urls:
+                continue
+            host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0].lower()
+            if host not in _OFFICIAL_DOMAIN_SET:
+                continue
+            seen_urls.add(url)
+            parts.append(f"[Web Source {idx}] Official Web\nURL: {url}\n{_trunc(content, MAX_CHUNK_CTX)}")
+            idx += 1
+
+    web_ctx = _trunc("\n\n---\n\n".join(parts), MAX_KB_CTX) if parts else ""
+    return {"web_context": web_ctx}
+
+
+def web_sufficiency_node(state: PipelineState) -> dict:
+    missing = state.get("unanswered_parts") or [state["question"]]
+    web_ctx = state.get("web_context", "")
+    prev_supported = list(state.get("supported_parts") or [])
+    prev_blocks = [state["verified_context"]] if state.get("verified_context") else []
+
+    if not web_ctx.strip():
+        detail = f"{state.get('sufficiency_detail', '')} | Official Web empty → 0/{len(missing)} added"
+        return {
+            "supported_parts": prev_supported,
+            "unanswered_parts": missing,
+            "sufficiency_detail": detail.strip(" |"),
+        }
+
+    parts_text = "\n".join(f"- {p}" for p in missing)
+    raw = (_WEB_SUFFICIENCY_PROMPT | fast_llm() | StrOutputParser()).invoke({
+        "parts": parts_text,
+        "ctx": web_ctx,
+    })
+
+    web_sup, still_missing, web_blocks = _grade_parts_against_context(
+        raw, web_ctx, "Web Source", expected_parts=missing, allow_split=False
+    )
+    all_supported = prev_supported + web_sup
+    all_blocks = prev_blocks + web_blocks
+    detail = f"{state.get('sufficiency_detail', '')} | Official Web: +{len(web_sup)}/{len(missing)} verified"
+    return {
+        "supported_parts": all_supported,
+        "unanswered_parts": still_missing,
+        "verified_context": "\n\n---\n\n".join(all_blocks),
+        "sufficiency_detail": detail.strip(" |"),
+    }
+
+
+def sufficiency_answer_node(state: PipelineState) -> dict:
+    supported = state.get("supported_parts") or []
+    unanswered = state.get("unanswered_parts") or []
+    verified_ctx = state.get("verified_context", "")
+
+    if not supported:
+        return {
+            "answer": "I couldn't find this in the official docs.",
+            "source": "sufficiency_refusal",
+        }
+
+    sup_lines = "\n".join(
+        f"- {p['part']} (supported by {p['source']}, URL: {p['url']})"
+        for p in supported
+    )
+    unsup_lines = "\n".join(f"- {p}" for p in unanswered) if unanswered else "— none —"
+
+    raw = (_SUFFICIENCY_ANS | power_llm() | StrOutputParser()).invoke({
+        "q": state["question"],
+        "supported": sup_lines,
+        "unsupported": unsup_lines,
+        "ctx": verified_ctx,
+    })
+    ans = _clean_answer(raw, [p["url"] for p in supported])
+
+    if unanswered and "couldn't find this in the official docs" not in ans.lower():
+        refusal_lines = "\n".join(f"- {p}: I couldn't find this in the official docs" for p in unanswered)
+        ans = f"{ans}\n\n**Unanswered Parts**\n{refusal_lines}"
+
+    used_web = any(p["source"].startswith("Web Source") for p in supported)
+    if unanswered:
+        src = "kb_and_web" if used_web else "partial_sufficiency"
+    else:
+        src = "kb_and_web" if used_web else "knowledge_base"
+    return {"answer": ans, "source": src}
+
+
 # ━━━━━━━━━━━━━━━━━━━━━  ROUTING  ━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 def route_guardrail(state: PipelineState) -> str:
@@ -610,7 +857,15 @@ def route_guardrail(state: PipelineState) -> str:
 
 
 def route_kb(state: PipelineState) -> str:
+    if SUFFICIENCY_CHECK:
+        return "kb_sufficiency"
     return "kb_answer" if state.get("kb_score", 0) >= KB_SCORE_THRESHOLD else "tavily_search"
+
+
+def route_kb_sufficiency(state: PipelineState) -> str:
+    if not state.get("unanswered_parts") and state.get("supported_parts"):
+        return "sufficiency_answer"
+    return "official_tavily_search"
 
 
 def route_web(state: PipelineState) -> str:
@@ -622,14 +877,18 @@ def route_web(state: PipelineState) -> str:
 def build_pipeline():
     g = StateGraph(PipelineState)
 
-    g.add_node("guardrail",     guardrail_node)
-    g.add_node("kb_search",     kb_search_node)
-    g.add_node("kb_answer",     kb_answer_node)
-    g.add_node("tavily_search", tavily_search_node)
-    g.add_node("web_evaluate",  web_evaluate_node)
-    g.add_node("web_answer",    web_answer_node)
-    g.add_node("deep_research", deep_research_node)
-    g.add_node("final_answer",  final_answer_node)
+    g.add_node("guardrail",              guardrail_node)
+    g.add_node("kb_search",              kb_search_node)
+    g.add_node("kb_answer",              kb_answer_node)
+    g.add_node("kb_sufficiency",         kb_sufficiency_node)
+    g.add_node("official_tavily_search", official_tavily_search_node)
+    g.add_node("web_sufficiency",        web_sufficiency_node)
+    g.add_node("sufficiency_answer",     sufficiency_answer_node)
+    g.add_node("tavily_search",          tavily_search_node)
+    g.add_node("web_evaluate",           web_evaluate_node)
+    g.add_node("web_answer",             web_answer_node)
+    g.add_node("deep_research",          deep_research_node)
+    g.add_node("final_answer",           final_answer_node)
 
     g.set_entry_point("guardrail")
 
@@ -637,7 +896,21 @@ def build_pipeline():
                             {"kb_search": "kb_search", END: END})
 
     g.add_conditional_edges("kb_search", route_kb,
-                            {"kb_answer": "kb_answer", "tavily_search": "tavily_search"})
+                            {
+                                "kb_answer": "kb_answer",
+                                "tavily_search": "tavily_search",
+                                "kb_sufficiency": "kb_sufficiency",
+                            })
+
+    g.add_conditional_edges("kb_sufficiency", route_kb_sufficiency,
+                            {
+                                "sufficiency_answer": "sufficiency_answer",
+                                "official_tavily_search": "official_tavily_search",
+                            })
+
+    g.add_edge("official_tavily_search", "web_sufficiency")
+    g.add_edge("web_sufficiency", "sufficiency_answer")
+    g.add_edge("sufficiency_answer", END)
 
     g.add_edge("kb_answer", END)
 
@@ -656,10 +929,12 @@ def build_pipeline():
 # ━━━━━━━━━━━━━━━━━━━━━━━  CLI  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 _LABELS = {
-    "guardrail":      "⛔ Guardrail",
-    "knowledge_base": "📚 Knowledge Base",
-    "kb_and_web":     "📚 KB + 🌐 Web",
-    "deep_research":  "🔬 Deep Research",
+    "guardrail":           "⛔ Guardrail",
+    "knowledge_base":      "📚 Knowledge Base",
+    "kb_and_web":          "📚 KB + 🌐 Web",
+    "deep_research":       "🔬 Deep Research",
+    "partial_sufficiency": "⚖️ Partial Verified Docs",
+    "sufficiency_refusal": "🚫 Not Found in Official Docs",
 }
 
 
