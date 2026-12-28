@@ -544,3 +544,11 @@ def test_stream_ask_emits_partial_kb_before_external_search(monkeypatch):
         assert early_token_idx < search_started_at_event
     finally:
         main.clear_answer_cache()
+
+
+def test_answer_prompts_ban_inventing_unretrieved_parameters():
+    for prompt_obj in (main._KB_ANS, main._SUFFICIENCY_ANS, main._PARTIAL_STREAM_ANS):
+        sys_msg = prompt_obj.messages[0].prompt.template
+        assert "NEVER invent" in sys_msg
+        assert "keyword arguments" in sys_msg
+        assert "route paths" in sys_msg or "route path" in sys_msg

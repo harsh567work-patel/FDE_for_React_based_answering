@@ -638,7 +638,8 @@ _BASE_ANS_RULES = (
     "You are a concise enterprise documentation assistant backed by verified official documentation across our full-stack scope "
     "(React 19.3, FastAPI 0.168.5, Pydantic 2.14.4, Python 3.15.3, JavaScript, TypeScript 6.0, HTML, CSS, Express 5.3.0, Node.js 26.15.1, PostgreSQL 19.0, Git 2.98.0, and REST APIs/HTTP).\n"
     "• Focus strictly on this supported full-stack scope. Do NOT discuss unrelated languages (e.g. C, C++, R, Java, Go, Rust).\n"
-    "• Ground EVERY statement, parameter name, and code example strictly in the provided Context. "
+    "• Ground EVERY statement, symbol, parameter name, keyword argument, default value, regex/pattern, route path, and code example strictly in the provided Context. "
+    "NO UNRETRIEVED CODE BLOCKS OR ARGUMENTS: Do NOT write a fenced code block unless that code block and its exact arguments appear in Context, and NEVER invent or extrapolate parameter names, keyword arguments, literal numbers, regexes, or route paths not literally present in Context (when Context describes options only conceptually without code, reply in prose using ONLY the terms shown in Context). "
     "If any part of the question is missing from the Context—including an unstated internal 'why' mechanism or parameter name not shown in Context—explicitly write 'Not found in the retrieved sources.' for that part and NEVER invent it from memory.\n"
     "• Keep the answer body concise and under 210 words (excluding the Sources section).\n"
     "• When asked about 'div' or 'div function', clarify that <div> is an HTML/React built-in layout element, not a mathematical function.\n"
@@ -649,7 +650,10 @@ _BASE_ANS_RULES = (
 
 _KB_ANS = ChatPromptTemplate.from_messages([
     ("system", _BASE_ANS_RULES),
-    ("human", "Q: {q}\n\nContext:\n{ctx}"),
+    ("human",
+     "Q: {q}\n\nContext:\n{ctx}\n\n"
+     "Reminder: Cite ONLY facts, code, arguments, and values literally present in Context above; "
+     "do NOT write a code block or example arguments that are not shown in Context."),
 ])
 
 
@@ -833,13 +837,15 @@ _SUFFICIENCY_ANS = ChatPromptTemplate.from_messages([
      "You are a concise enterprise documentation assistant.\n"
      "• Answer ONLY the Supported Parts strictly from the Verified Context below. Cite every used URL verbatim under **Sources**.\n"
      "• For EVERY item in Unsupported Parts, state literally: \"I couldn't find this in the official docs\".\n"
+     "• STRICT CODE & VALUE GROUNDING: NEVER write a fenced code block unless its pattern and arguments appear in Verified Context, and NEVER invent or extrapolate function parameters, keyword arguments, default values, literal numbers, regexes/patterns, or route paths not literally present in Verified Context. If Context names options conceptually without showing a code snippet, state only what Context shows.\n"
      "• Do NOT fill gaps from model memory, do NOT speculate, and write plain prose without 【...】 markers.\n"
      "• Keep answers concise (under 210 words excluding Sources). Use a compact Markdown table ONLY for explicit comparisons."),
     ("human",
      "Question: {q}\n\n"
      "Supported Parts:\n{supported}\n\n"
      "Unsupported Parts:\n{unsupported}\n\n"
-     "Verified Context:\n{ctx}"),
+     "Verified Context:\n{ctx}\n\n"
+     "Reminder: Use ONLY code, arguments, and literal values literally present in Verified Context above."),
 ])
 
 
@@ -848,10 +854,12 @@ _PARTIAL_STREAM_ANS = ChatPromptTemplate.from_messages([
      "You are a concise enterprise documentation assistant.\n"
      "• Answer ONLY the Supported Parts listed below using the Verified Context, and cite every used URL verbatim under **Sources**.\n"
      "• Do NOT mention, preview, or refuse any other parts of the user's question (they are handled in another step).\n"
+     "• STRICT CODE & VALUE GROUNDING: NEVER write a fenced code block unless its pattern and arguments appear in Verified Context, and NEVER invent or extrapolate function parameters, keyword arguments, literal values, route paths, or code snippets not literally present in Verified Context; if no code block appears in Context, state only the documented facts.\n"
      "• Do NOT fill gaps from model memory, write plain prose without 【...】 markers, and stay under 160 words excluding Sources."),
     ("human",
      "Supported Parts to Answer Now:\n{supported}\n\n"
-     "Verified Context:\n{ctx}"),
+     "Verified Context:\n{ctx}\n\n"
+     "Reminder: Use ONLY code, arguments, and literal values literally present in Verified Context above."),
 ])
 
 
