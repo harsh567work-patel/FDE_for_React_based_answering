@@ -31,6 +31,7 @@ load_dotenv()
 
 FAST_MODEL   = os.getenv("FAST_MODEL",   "qwen/qwen3.8-27b")
 POWER_MODEL  = os.getenv("POWER_MODEL",  "openai/gpt-oss-120b")
+SUFFICIENCY_CHECK = os.getenv("SUFFICIENCY_CHECK", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 KB_SCORE_THRESHOLD  = 7        # ≥ 7 → answer from KB directly
 WEB_SCORE_THRESHOLD = 6        # ≥ 6 → answer from KB + web
@@ -41,6 +42,30 @@ MAX_KB_CTX    = 5600           # chars sent to answer LLM (preserves all 6 sourc
 MAX_CHUNK_CTX = 820            # per-chunk body cap so later sources aren't truncated
 MAX_WEB_CTX   = 3500
 MAX_DEEP_CTX  = 4500
+
+OFFICIAL_DOMAINS = [
+    "react.dev",
+    "fastapi.tiangolo.com",
+    "pydantic.dev",
+    "docs.pydantic.dev",
+    "docs.python.org",
+    "peps.python.org",
+    "developer.mozilla.org",
+    "tc39.es",
+    "typescriptlang.org",
+    "www.typescriptlang.org",
+    "html.spec.whatwg.org",
+    "drafts.csswg.org",
+    "expressjs.com",
+    "nodejs.org",
+    "postgresql.org",
+    "www.postgresql.org",
+    "git-scm.com",
+    "httpwg.org",
+    "rfc-editor.org",
+    "www.rfc-editor.org",
+]
+_OFFICIAL_DOMAIN_SET = frozenset(OFFICIAL_DOMAINS)
 
 ALLOWED_DOMAINS = (
     "React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML, CSS, "
@@ -59,6 +84,10 @@ class PipelineState(TypedDict):
     web_score: int             # checklist-based 1-10
     web_score_detail: str
     deep_context: str          # deep-research results
+    supported_parts: list[dict]
+    unanswered_parts: list[str]
+    verified_context: str
+    sufficiency_detail: str
     answer: str
     source: str                # pipeline path label
 
@@ -144,7 +173,7 @@ def _contains_term(text: str, term: str) -> bool:
 
 
 def _extract_json(text: str) -> dict:
-    """Robustly extract JSON from LLM output."""
+    """Robustly extract flat JSON from LLM output."""
     # Try direct parse
     try:
         return json.loads(text)
@@ -158,6 +187,70 @@ def _extract_json(text: str) -> dict:
         except json.JSONDecodeError:
             pass
     return {}
+
+
+def _norm_ws(text: str) -> str:
+    """Collapse all whitespace runs into single spaces for quote verification."""
+    return " ".join(text.split())
+
+
+def _parse_nested_json(text: str) -> dict | None:
+    """Parse nested JSON objects from LLM output, returning None if invalid."""
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
+    if fence:
+        cleaned = fence.group(1).strip()
+
+    try:
+        parsed = json.loads(cleaned, strict=False)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder(strict=False)
+    for i, ch in enumerate(cleaned):
+        if ch == "{":
+            try:
+                parsed, _ = decoder.raw_decode(cleaned, i)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _extract_numbered_chunks(ctx: str, label_prefix: str = "KB Source") -> dict[int, dict[str, str]]:
+    """Extract {chunk_num: {'url': ..., 'body': ...}} from formatted KB/Web context."""
+    chunks: dict[int, dict[str, str]] = {}
+    pattern = re.compile(
+        rf"\[{re.escape(label_prefix)}\s+(\d+)\][^\n]*\nURL:\s*([^\n]*)\n([\s\S]*?)(?=\n\n---\n\n\[{re.escape(label_prefix)}\s+\d+\]|\Z)"
+    )
+    for m in pattern.finditer(ctx):
+        num = int(m.group(1))
+        url = m.group(2).strip()
+        body = m.group(3).strip()
+        chunks[num] = {"url": url, "body": body}
+    return chunks
+
+
+def _verify_quote_in_chunk(
+    quote: str | None,
+    chunk_num: int | str | None,
+    chunks: dict[int, dict[str, str]],
+) -> bool:
+    """Confirm quote appears verbatim (ignoring whitespace) inside the specified chunk."""
+    if not isinstance(quote, str) or chunk_num is None or isinstance(chunk_num, bool):
+        return False
+    try:
+        idx = int(chunk_num)
+    except (TypeError, ValueError):
+        return False
+    if idx not in chunks:
+        return False
+    norm_quote = _norm_ws(quote)
+    if len(norm_quote) < 4:
+        return False
+    return norm_quote in _norm_ws(chunks[idx]["body"])
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━  NODE 1 — GUARDRAIL  ━━━━━━━━━━━━━━
@@ -396,6 +489,11 @@ def _fmt_tavily(raw) -> str:
         else:
             parts.append(str(r))
     return "\n\n".join(parts) if parts else "No search results found."
+
+
+def official_tavily_tool() -> TavilySearch:
+    """Create a Tavily search tool restricted strictly to official documentation domains."""
+    return TavilySearch(max_results=3, include_domains=OFFICIAL_DOMAINS)
 
 
 def tavily_search_node(state: PipelineState) -> dict:
