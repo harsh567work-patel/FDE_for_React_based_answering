@@ -552,3 +552,13 @@ def test_answer_prompts_ban_inventing_unretrieved_parameters():
         assert "NEVER invent" in sys_msg
         assert "keyword arguments" in sys_msg
         assert "route paths" in sys_msg or "route path" in sys_msg
+
+
+def test_frontend_handles_partial_sufficiency_and_refusal():
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'case "partial_sufficiency"' in js
+    assert 'case "sufficiency_refusal"' in js
+    assert "Partial Verified Docs" in js
+    assert "Not Found in Official Docs" in js

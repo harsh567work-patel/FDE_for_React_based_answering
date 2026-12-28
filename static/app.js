@@ -159,7 +159,7 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
         </div>
       `;
-    } else if (data.source !== "guardrail") {
+    } else if (data.source === "sufficiency_refusal") {
       metaHtml = `
         <div class="meta-status-card">
           <div class="meta-status-header">
@@ -169,7 +169,36 @@ document.addEventListener("DOMContentLoaded", () => {
             <div class="meta-score-row">
               ${data.kb_score !== null && data.kb_score !== undefined ? `
                 <span class="meta-score-pill">
-                  KB Score: <strong>${data.kb_score}/10</strong> ${data.kb_score >= 7 ? "[Direct Match]" : "[Fallback]"}
+                  KB Score: <strong>${data.kb_score}/10</strong> [Unverified]
+                </span>
+              ` : ""}
+              <span class="meta-score-pill">
+                Status: <strong>Refused (Not in Official Docs)</strong>
+              </span>
+              <span class="meta-score-pill">
+                Time: <strong>${data.duration}s</strong>
+              </span>
+            </div>
+          </div>
+          ${data.kb_score_detail ? `
+            <div class="meta-detail-box">${escapeHtml(data.kb_score_detail)}</div>
+          ` : ""}
+        </div>
+      `;
+    } else if (data.source !== "guardrail") {
+      const kbBadge = data.source === "partial_sufficiency"
+        ? "[Partial Verified]"
+        : (data.kb_score >= 7 ? "[Direct Match]" : "[Fallback]");
+      metaHtml = `
+        <div class="meta-status-card">
+          <div class="meta-status-header">
+            <span class="meta-route-tag">
+              <strong>Route:</strong> ${routeLabel}
+            </span>
+            <div class="meta-score-row">
+              ${data.kb_score !== null && data.kb_score !== undefined ? `
+                <span class="meta-score-pill">
+                  KB Score: <strong>${data.kb_score}/10</strong> ${kbBadge}
                 </span>
               ` : ""}
               ${data.web_score !== null && data.web_score !== undefined ? `
@@ -242,6 +271,8 @@ document.addEventListener("DOMContentLoaded", () => {
       case "capability": return "Assistant Capabilities & Scope";
       case "knowledge_base": return "Knowledge Base Direct";
       case "kb_and_web": return "Knowledge Base + Web Research";
+      case "partial_sufficiency": return "Partial Verified Docs";
+      case "sufficiency_refusal": return "Not Found in Official Docs";
       case "deep_research": return "Deep Web Research";
       default: return "Enterprise Copilot";
     }
@@ -249,11 +280,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function getRouteTagClass(src) {
     switch (src) {
-      case "guardrail": return "tag-blocked";
+      case "guardrail":
+      case "sufficiency_refusal":
+        return "tag-blocked";
       case "capability": return "tag-route";
       case "knowledge_base": return "tag-route";
-      case "kb_and_web": return "tag-web";
-      case "deep_research": return "tag-web";
+      case "kb_and_web":
+      case "partial_sufficiency":
+      case "deep_research":
+        return "tag-web";
       default: return "tag-assistant";
     }
   }
