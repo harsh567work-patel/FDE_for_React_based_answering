@@ -1,11 +1,11 @@
 """
 Full-Stack Documentation Engine — v2 (Optimized)
 =================================================
-Two-model architecture  +  deterministic KB scoring  +  source attribution.
+Two-model architecture  +  deterministic KB scoring  +  sufficiency verification.
 
 Models
 ------
-FAST  → qwen/qwen3.8-27b      guardrail · web eval · query refinement
+FAST  → qwen/qwen3.8-27b      guardrail · evidence quote grading
 POWER → openai/gpt-oss-120b   answer generation only
 NONE  → KB scoring             deterministic — zero LLM calls
 """
@@ -33,22 +33,18 @@ load_dotenv()
 
 FAST_MODEL   = os.getenv("FAST_MODEL",   "qwen/qwen3.8-27b")
 POWER_MODEL  = os.getenv("POWER_MODEL",  "openai/gpt-oss-120b")
-SUFFICIENCY_CHECK = os.getenv("SUFFICIENCY_CHECK", "false").strip().lower() in {"1", "true", "yes", "on"}
 FAST_PATH_ROUTING = os.getenv("FAST_PATH_ROUTING", "true").strip().lower() in {"1", "true", "yes", "on"}
 ENABLE_ANSWER_CACHE = os.getenv("ENABLE_ANSWER_CACHE", "true").strip().lower() in {"1", "true", "yes", "on"}
 DEEP_PATH_TIMEOUT_S = float(os.getenv("DEEP_PATH_TIMEOUT_S", "15.0"))
 
 KB_SCORE_THRESHOLD  = 7        # ≥ 7 → strong KB score
 MIN_FAST_KW         = float(os.getenv("MIN_FAST_KW", "0.50"))  # lexical guard against single-keyword traps
-WEB_SCORE_THRESHOLD = 6        # ≥ 6 → answer from KB + web
 KB_TOP_K            = 6        # diverse chunks passed to answer LLM
 KB_CANDIDATE_K      = 16       # candidate pool fetched from Qdrant
 
 MAX_KB_CTX        = 5600           # chars sent to answer LLM (preserves all 6 source headers + URLs)
 MAX_CHUNK_CTX     = 820            # per-chunk body cap so later sources aren't truncated
 MAX_WEB_CHUNK_CTX = 1400           # per-web-snippet cap so intro headers don't clip key sentences
-MAX_WEB_CTX       = 3500
-MAX_DEEP_CTX      = 4500
 
 PINNED_VERSIONS: dict[str, str] = {
     "react": "19.3",
@@ -104,10 +100,7 @@ class PipelineState(TypedDict):
     kb_score: int              # deterministic 1-10
     kb_top_kw: float           # top chunk lexical token match ratio (0.0-1.0)
     kb_score_detail: str       # human-readable breakdown
-    web_context: str           # formatted web results
-    web_score: int             # checklist-based 1-10
-    web_score_detail: str
-    deep_context: str          # deep-research results
+    web_context: str           # formatted official web results
     supported_parts: list[dict]
     unanswered_parts: list[str]
     timed_out_parts: list[str]
@@ -198,23 +191,6 @@ def _tokenize(text: str) -> set[str]:
 def _contains_term(text: str, term: str) -> bool:
     """Match a keyword on word/symbol boundaries so 'java' never matches 'javascript'."""
     return bool(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", text))
-
-
-def _extract_json(text: str) -> dict:
-    """Robustly extract flat JSON from LLM output."""
-    # Try direct parse
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    # Try extracting JSON block
-    m = re.search(r"\{[^{}]*\}", text, re.DOTALL)
-    if m:
-        try:
-            return json.loads(m.group())
-        except json.JSONDecodeError:
-            pass
-    return {}
 
 
 def _norm_ws(text: str) -> str:
@@ -805,8 +781,6 @@ def kb_answer_node(state: PipelineState) -> dict:
     }
 
 
-# ━━━━━━━━━━━━━━━━━━  NODE 4 — TAVILY WEB SEARCH  ━━━━━━━━━━━
-
 def _is_official_url(url: str) -> bool:
     """Return True only when url hostname belongs strictly to _OFFICIAL_DOMAIN_SET."""
     clean = (url or "").strip()
@@ -822,165 +796,9 @@ def _is_official_url(url: str) -> bool:
     return True
 
 
-def _fmt_tavily(raw, official_only: bool = False) -> str:
-    if isinstance(raw, dict):
-        if raw.get("error"):
-            return f"Search error: {raw['error']}"
-        items = raw.get("results", [])
-    elif isinstance(raw, list):
-        items = raw
-    else:
-        return str(raw)
-
-    parts = []
-    for r in items:
-        if isinstance(r, dict):
-            url = (r.get("url") or "").strip()
-            if official_only and not _is_official_url(url):
-                continue
-            parts.append(f"[Web] {url}\n{r.get('content', '')}")
-        elif not official_only:
-            parts.append(str(r))
-    if parts:
-        return "\n\n".join(parts)
-    return "No official documentation results found." if official_only else "No search results found."
-
-
 def official_tavily_tool(max_results: int = 3) -> TavilySearch:
     """Create a Tavily search tool restricted strictly to official documentation domains."""
     return TavilySearch(max_results=max_results, include_domains=OFFICIAL_DOMAINS)
-
-
-def tavily_search_node(state: PipelineState) -> dict:
-    try:
-        raw = official_tavily_tool(max_results=5).invoke(state["question"])
-        txt = _fmt_tavily(raw, official_only=True)
-    except Exception as e:
-        txt = f"Search error: {e}"
-    return {"web_context": _trunc(txt, MAX_WEB_CTX)}
-
-
-# ━━━━━━━━━━━━━━━  NODE 5 — WEB EVAL (CHECKLIST)  ━━━━━━━━━━━
-
-_WEB_EVAL = ChatPromptTemplate.from_messages([
-    ("system",
-     "Evaluate if these search results can answer the question.\n"
-     "Reply with ONLY valid JSON — no other text:\n"
-     '{{"addresses_question": true/false, "has_specifics": true/false, '
-     '"authoritative": true/false, "sufficient": true/false}}'),
-    ("human", "Question: {q}\n\nResults:\n{ctx}"),
-])
-
-
-def web_evaluate_node(state: PipelineState) -> dict:
-    web_ctx = state.get("web_context", "")
-    if not _extract_context_urls(web_ctx) and not re.search(r"https?://\S+", web_ctx):
-        return {
-            "web_score": 1,
-            "web_score_detail": "No official web sources found → score=1/10",
-        }
-
-    raw = (_WEB_EVAL | fast_llm() | StrOutputParser()).invoke({
-        "q": state["question"],
-        "ctx": web_ctx,
-    })
-    criteria = _extract_json(raw)
-    true_count = sum(1 for v in criteria.values() if v is True)
-    score = max(1, round(true_count * 2.5))
-
-    detail = " | ".join(f"{k}={'✓' if v else '✗'}" for k, v in criteria.items())
-    detail += f" → {true_count}/4 → score={score}/10"
-
-    return {"web_score": score, "web_score_detail": detail}
-
-
-# ━━━━━━━━━━━━━━━  NODE 6 — WEB-AUGMENTED ANSWER  ━━━━━━━━━━━
-
-_WEB_ANS = ChatPromptTemplate.from_messages([
-    ("system", _BASE_ANS_RULES),
-    ("human", "Q: {q}\n\nKB Context:\n{kb}\n\nWeb Context:\n{web}"),
-])
-
-
-def web_answer_node(state: PipelineState) -> dict:
-    kb = state.get("kb_context", "— none —")
-    web = state.get("web_context", "— none —")
-    raw = (_WEB_ANS | power_llm() | StrOutputParser()).invoke({
-        "q": state["question"],
-        "kb": kb,
-        "web": web,
-    })
-    urls = list(dict.fromkeys(_extract_context_urls(kb) + re.findall(r"(?m)^\[Web\]\s*(https?://\S+)", web)))
-    return {"answer": _clean_answer(raw, urls), "source": "kb_and_web"}
-
-
-# ━━━━━━━━━━━━━━━━  NODE 7 — DEEP RESEARCH  ━━━━━━━━━━━━━━━━━
-
-_REFINE = ChatPromptTemplate.from_messages([
-    ("system", "Rewrite into a precise technical search query focusing strictly on our supported full-stack web technologies. Reply with ONLY the query."),
-    ("human", "{q}"),
-])
-
-
-def deep_research_node(state: PipelineState) -> dict:
-    refined = (_REFINE | fast_llm() | StrOutputParser()).invoke(
-        {"q": state["question"]}
-    ).strip()
-
-    try:
-        raw = official_tavily_tool(max_results=5).invoke(refined)
-        txt = _fmt_tavily(raw, official_only=True)
-    except Exception as e:
-        txt = f"Deep search error: {e}"
-
-    return {"deep_context": _trunc(txt, MAX_DEEP_CTX)}
-
-
-# ━━━━━━━━━━━━━━━━━━  NODE 8 — FINAL ANSWER  ━━━━━━━━━━━━━━━━
-
-_FINAL_ANS = ChatPromptTemplate.from_messages([
-    ("system", _BASE_ANS_RULES),
-    ("human", "Q: {q}\n\nAll Context:\n{ctx}"),
-])
-
-
-def _is_empty_search_result(txt: str | None) -> bool:
-    s = (txt or "").strip()
-    return not s or s.startswith(("No official documentation", "No search results", "Search error:", "Deep search error:"))
-
-
-def final_answer_node(state: PipelineState) -> dict:
-    web_ctx = state.get("web_context")
-    deep_ctx = state.get("deep_context")
-    if (
-        state.get("kb_score", 0) < KB_SCORE_THRESHOLD
-        and _is_empty_search_result(web_ctx)
-        and _is_empty_search_result(deep_ctx)
-    ):
-        return {
-            "answer": "I couldn't find this in the official docs.",
-            "source": "sufficiency_refusal",
-        }
-
-    # Reserve explicit budgets so full KB/Web contexts never crowd out deep_context
-    budget_map = [
-        ("KB Context", state.get("kb_context"), 1150),
-        ("Web Context", web_ctx, 1150),
-        ("Deep Research", deep_ctx, 2050),
-    ]
-    sections = [
-        f"### {label}\n{_trunc(content, limit)}"
-        for label, content, limit in budget_map
-        if content
-    ]
-
-    ctx = "\n\n---\n\n".join(sections) or "No context found."
-
-    raw = (_FINAL_ANS | power_llm() | StrOutputParser()).invoke({
-        "q": state["question"],
-        "ctx": _trunc(ctx, MAX_DEEP_CTX),
-    })
-    return {"answer": _clean_answer(raw, _extract_context_urls(ctx)), "source": "deep_research"}
 
 
 # ━━━━━━━━━━━━━━━━━  SUFFICIENCY CHECK NODES  ━━━━━━━━━━━━━━━━━
@@ -1336,11 +1154,7 @@ def route_guardrail(state: PipelineState) -> str:
 
 
 def route_kb(state: PipelineState) -> str:
-    if SUFFICIENCY_CHECK:
-        if _should_use_fast_path(state):
-            return "kb_answer"
-        return "kb_sufficiency"
-    return "kb_answer" if state.get("kb_score", 0) >= KB_SCORE_THRESHOLD else "tavily_search"
+    return "kb_answer" if _should_use_fast_path(state) else "kb_sufficiency"
 
 
 def route_kb_sufficiency(state: PipelineState) -> str:
@@ -1349,13 +1163,9 @@ def route_kb_sufficiency(state: PipelineState) -> str:
     return "official_tavily_search"
 
 
-def route_web(state: PipelineState) -> str:
-    return "web_answer" if state.get("web_score", 0) >= WEB_SCORE_THRESHOLD else "deep_research"
-
-
 def route_fast_answer(state: PipelineState) -> str:
     """Escalate a fast-path answer to the deep path if code/params/values aren't grounded in KB."""
-    if SUFFICIENCY_CHECK and FAST_PATH_ROUTING:
+    if FAST_PATH_ROUTING:
         grounded, _ = _fast_path_answer_grounded(state.get("answer", ""), state.get("kb_context", ""))
         if not grounded:
             return "kb_sufficiency"
@@ -1374,11 +1184,6 @@ def build_pipeline():
     g.add_node("official_tavily_search", official_tavily_search_node)
     g.add_node("web_sufficiency",        web_sufficiency_node)
     g.add_node("sufficiency_answer",     sufficiency_answer_node)
-    g.add_node("tavily_search",          tavily_search_node)
-    g.add_node("web_evaluate",           web_evaluate_node)
-    g.add_node("web_answer",             web_answer_node)
-    g.add_node("deep_research",          deep_research_node)
-    g.add_node("final_answer",           final_answer_node)
 
     g.set_entry_point("guardrail")
 
@@ -1388,7 +1193,6 @@ def build_pipeline():
     g.add_conditional_edges("kb_search", route_kb,
                             {
                                 "kb_answer": "kb_answer",
-                                "tavily_search": "tavily_search",
                                 "kb_sufficiency": "kb_sufficiency",
                             })
 
@@ -1404,15 +1208,6 @@ def build_pipeline():
 
     g.add_conditional_edges("kb_answer", route_fast_answer, {"kb_sufficiency": "kb_sufficiency", END: END})
 
-    g.add_edge("tavily_search", "web_evaluate")
-
-    g.add_conditional_edges("web_evaluate", route_web,
-                            {"web_answer": "web_answer", "deep_research": "deep_research"})
-
-    g.add_edge("web_answer", END)
-    g.add_edge("deep_research", "final_answer")
-    g.add_edge("final_answer", END)
-
     return g.compile()
 
 
@@ -1423,7 +1218,6 @@ _LABELS = {
     "clarification":       "❓ Clarification Needed",
     "knowledge_base":      "📚 Knowledge Base",
     "kb_and_web":          "📚 KB + 🌐 Web",
-    "deep_research":       "🔬 Deep Research",
     "partial_sufficiency": "⚖️ Partial Verified Docs",
     "sufficiency_refusal": "🚫 Not Found in Official Docs",
 }
@@ -1465,37 +1259,22 @@ def stream_ask(question: str, use_cache: bool = True) -> Iterator[tuple[str, obj
             {"q": question, "ctx": state["kb_context"]}
         ):
             buf.append(chunk)
-            if not SUFFICIENCY_CHECK:
-                yield ("token", chunk)
         final_ans = _clean_answer("".join(buf), _extract_context_urls(state["kb_context"]))
-        if SUFFICIENCY_CHECK and FAST_PATH_ROUTING:
+        if FAST_PATH_ROUTING:
             grounded, missing_tokens = _fast_path_answer_grounded(final_ans, state["kb_context"])
             if not grounded:
                 yield ("status", f"⚠️ Fast path used unretrieved code/values ({', '.join(missing_tokens[:3])}) → switching to Deep Path")
                 next_node = "kb_sufficiency"
             else:
                 yield ("token", final_ans)
+        else:
+            yield ("token", final_ans)
         if next_node == "kb_answer":
             state.update({"answer": final_ans, "source": "knowledge_base"})
             if use_cache:
                 store_cached_answer(question, dict(state))
             yield ("done", dict(state))
             return
-
-    if not SUFFICIENCY_CHECK:
-        yield ("status", "🌐 Standard Web Fallback")
-        state.update(tavily_search_node(state))
-        state.update(web_evaluate_node(state))
-        if route_web(state) == "web_answer":
-            state.update(web_answer_node(state))
-        else:
-            state.update(deep_research_node(state))
-            state.update(final_answer_node(state))
-        yield ("token", state.get("answer", ""))
-        if use_cache:
-            store_cached_answer(question, dict(state))
-        yield ("done", dict(state))
-        return
 
     # Deep path with early useful output + live progress
     state["route_tier"] = "deep"
@@ -1634,11 +1413,8 @@ def main():
             for line in result["kb_score_detail"].split("\n"):
                 print(f"    {line}")
 
-        if result.get("web_score"):
-            print(f"  Web Score : {result['web_score']}/10  "
-                  f"{'✅ Good' if result['web_score'] >= WEB_SCORE_THRESHOLD else '→ Deep Research'}")
-        if result.get("web_score_detail"):
-            print(f"    {result['web_score_detail']}")
+        if result.get("sufficiency_detail"):
+            print(f"  Verify    : {result['sufficiency_detail']}")
 
 
 if __name__ == "__main__":

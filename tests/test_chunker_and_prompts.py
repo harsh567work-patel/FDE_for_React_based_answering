@@ -192,7 +192,7 @@ def test_clean_answer_strips_oai_markers_and_adds_sources():
 
 
 def test_kb_prompts_reflect_official_react_fastapi_pydantic_sources():
-    for prompt in (main._KB_ANS, main._WEB_ANS, main._FINAL_ANS):
+    for prompt in (main._KB_ANS,):
         sys_msg = prompt.messages[0].prompt.template
         assert "19.3" in sys_msg
         assert "0.168.5" in sys_msg

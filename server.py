@@ -23,9 +23,9 @@ if WORKSPACE_DIR not in sys.path:
 from knowledge_base.vector_store import COLLECTION_NAME  # noqa: E402
 from main import (  # noqa: E402
     FAST_MODEL,
+    FAST_PATH_ROUTING,
     KB_SCORE_THRESHOLD,
     POWER_MODEL,
-    WEB_SCORE_THRESHOLD,
     build_pipeline,
     lookup_cached_answer,
     store_cached_answer,
@@ -70,8 +70,6 @@ class ChatResponse(BaseModel):
     source: str
     kb_score: int | None = None
     kb_score_detail: str | None = None
-    web_score: int | None = None
-    web_score_detail: str | None = None
     duration: float
     timestamp: float
 
@@ -83,7 +81,8 @@ def get_status():
         "fast_model": FAST_MODEL,
         "power_model": POWER_MODEL,
         "kb_threshold": KB_SCORE_THRESHOLD,
-        "web_threshold": WEB_SCORE_THRESHOLD,
+        "sufficiency_check": True,
+        "fast_path_routing": FAST_PATH_ROUTING,
         "collection": COLLECTION_NAME,
         "catalog": [
             "React",
@@ -109,8 +108,6 @@ def _to_chat_response(q: str, result: dict, duration: float) -> ChatResponse:
         source=result.get("source", "unknown"),
         kb_score=result.get("kb_score"),
         kb_score_detail=result.get("kb_score_detail"),
-        web_score=result.get("web_score"),
-        web_score_detail=result.get("web_score_detail"),
         duration=duration,
         timestamp=time.time(),
     )

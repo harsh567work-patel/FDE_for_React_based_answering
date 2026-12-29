@@ -65,13 +65,10 @@ def test_parse_nested_json_and_whitespace_quote_verifier():
     assert main._verify_quote_in_chunk("cache the result", 99, chunks) is False
     assert main._verify_quote_in_chunk(None, 1, chunks) is False
 
-    # Flat _extract_json fails on nested JSON, whereas _parse_nested_json succeeds
-    assert main._extract_json(nested) == {}
     assert main._parse_nested_json("not json at all") is None
 
 
 def test_sufficiency_all_supported_skips_tavily_and_cites_urls(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()))
 
     tavily_called = False
@@ -126,7 +123,6 @@ def test_sufficiency_all_supported_skips_tavily_and_cites_urls(monkeypatch):
 
 
 def test_sufficiency_partly_supported_searches_official_web_and_answers(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     searched_queries = []
@@ -198,7 +194,6 @@ def test_sufficiency_partly_supported_searches_official_web_and_answers(monkeypa
 
 
 def test_sufficiency_partly_supported_refuses_unverified_part(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     class _EmptyTavily:
@@ -237,7 +232,6 @@ def test_sufficiency_partly_supported_refuses_unverified_part(monkeypatch):
 
 
 def test_sufficiency_nothing_supported_refuses_without_power_llm(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     class _EmptyTavily:
@@ -267,7 +261,6 @@ def test_sufficiency_nothing_supported_refuses_without_power_llm(monkeypatch):
 
 
 def test_sufficiency_made_up_quote_rejected_by_verifier(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     class _EmptyTavily:
@@ -302,7 +295,6 @@ def test_sufficiency_made_up_quote_rejected_by_verifier(monkeypatch):
 
 
 def test_sufficiency_invalid_json_treated_as_unanswered(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "FAST_PATH_ROUTING", False)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
@@ -330,33 +322,7 @@ def test_sufficiency_invalid_json_treated_as_unanswered(monkeypatch):
     assert res["answer"] == "I couldn't find this in the official docs."
 
 
-def test_sufficiency_flag_off_keeps_legacy_routing(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", False)
-    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()))
-
-    def _fast():
-        def _call(prompt_val):
-            txt = prompt_val.to_string()
-            if "intake gatekeeper" in txt:
-                return "relevant"
-            raise AssertionError("kb_sufficiency should not run when SUFFICIENCY_CHECK is False")
-
-        return RunnableLambda(_call)
-
-    monkeypatch.setattr(main, "fast_llm", _fast)
-    monkeypatch.setattr(
-        main,
-        "power_llm",
-        lambda: RunnableLambda(lambda _: "Legacy KB answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
-    )
-
-    res = main.build_pipeline().invoke({"question": "What is useMemo?"})
-    assert res["source"] == "knowledge_base"
-    assert "Legacy KB answer." in res["answer"]
-
-
 def test_fast_path_skips_grader_for_simple_well_covered_query(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "FAST_PATH_ROUTING", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
@@ -415,7 +381,6 @@ def test_parallel_official_search_runs_subqueries_concurrently(monkeypatch):
 
 
 def test_deep_path_timeout_returns_verified_kb_part_and_marks_unverified(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "DEEP_PATH_TIMEOUT_S", 0.08)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
@@ -480,7 +445,6 @@ def test_answer_cache_keyed_by_language_and_version():
 
 def test_stream_ask_emits_partial_kb_before_external_search(monkeypatch):
     main.clear_answer_cache()
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     search_started_at_event = None
@@ -566,7 +530,6 @@ def test_frontend_handles_partial_sufficiency_and_refusal():
 
 def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
     main.clear_answer_cache()
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
     class _FakeTavily:
@@ -629,7 +592,6 @@ def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
 
 
 def test_fast_path_unretrieved_code_escalates_to_deep_path(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
     monkeypatch.setattr(main, "FAST_PATH_ROUTING", True)
     monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
 
@@ -804,41 +766,28 @@ def test_normal_short_questions_still_pass_guardrail(monkeypatch):
         assert res == {"is_relevant": True}, f"Short question blocked unexpectedly: {q}"
 
 
-def test_legacy_web_path_rejects_non_official_sources(monkeypatch):
-    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", False)
+def test_sufficiency_is_only_pipeline_and_filters_non_official_domains(monkeypatch):
+    compiled = main.build_pipeline()
+    node_names = set(compiled.nodes.keys())
+    for removed in ("tavily_search", "web_evaluate", "web_answer", "deep_research", "final_answer"):
+        assert removed not in node_names
+    assert not hasattr(main, "tavily_search_node")
+    assert not hasattr(main, "web_evaluate_node")
+    assert not hasattr(main, "deep_research_node")
 
     class _FakeMixedTavily:
         def invoke(self, query):
             return {
                 "results": [
                     {"url": "https://store.steampowered.com/app/12345/controllers", "content": "Steam controller setup guide."},
-                    {"url": "https://steamcommunity.com/sharedfiles/filedetails/?id=999", "content": "Use Big Picture mode."},
+                    {"url": "https://developer.mozilla.org/es/docs/Web/JavaScript/Guide/Closures", "content": "Spanish closure doc."},
                     {"url": "https://medium.com/random-blog/react-controllers", "content": "Blog post."},
                 ]
             }
 
-    monkeypatch.setattr(main, "official_tavily_tool", lambda max_results=5: _FakeMixedTavily())
-    monkeypatch.setattr(main, "fast_llm", lambda: RunnableLambda(lambda _: "controllers query"))
-    monkeypatch.setattr(main, "power_llm", lambda: RunnableLambda(lambda _: (_ for _ in ()).throw(AssertionError("should refuse instead of hallucinating"))))
-
-    web_res = main.tavily_search_node({"question": "How do controllers work?"})
-    assert "steampowered.com" not in web_res["web_context"]
-    assert "steamcommunity.com" not in web_res["web_context"]
-    assert web_res["web_context"] == "No official documentation results found."
-
-    eval_res = main.web_evaluate_node({"question": "How do controllers work?", "web_context": web_res["web_context"]})
-    assert eval_res["web_score"] == 1
-
-    deep_res = main.deep_research_node({"question": "How do controllers work?"})
-    assert "steampowered.com" not in deep_res["deep_context"]
-    assert deep_res["deep_context"] == "No official documentation results found."
-
-    final_res = main.final_answer_node({
+    monkeypatch.setattr(main, "official_tavily_tool", lambda max_results=3: _FakeMixedTavily())
+    web_res = main.official_tavily_search_node({
         "question": "How do controllers work?",
-        "kb_score": 3,
-        "kb_context": "",
-        "web_context": web_res["web_context"],
-        "deep_context": deep_res["deep_context"],
+        "unanswered_parts": ["How do controllers work?"],
     })
-    assert final_res["source"] == "sufficiency_refusal"
-    assert final_res["answer"] == "I couldn't find this in the official docs."
+    assert web_res["web_context"] == ""

@@ -205,11 +205,6 @@ document.addEventListener("DOMContentLoaded", () => {
                   KB Score: <strong>${data.kb_score}/10</strong> ${kbBadge}
                 </span>
               ` : ""}
-              ${data.web_score !== null && data.web_score !== undefined ? `
-                <span class="meta-score-pill">
-                  Web Score: <strong>${data.web_score}/10</strong> ${data.web_score >= 6 ? "[Verified]" : "[Deep Search]"}
-                </span>
-              ` : ""}
               <span class="meta-score-pill">
                 Time: <strong>${data.duration}s</strong>
               </span>
@@ -217,9 +212,6 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
           ${data.kb_score_detail ? `
             <div class="meta-detail-box">${escapeHtml(data.kb_score_detail)}</div>
-          ` : ""}
-          ${data.web_score_detail ? `
-            <div class="meta-detail-box">${escapeHtml(data.web_score_detail)}</div>
           ` : ""}
         </div>
       `;
@@ -278,7 +270,6 @@ document.addEventListener("DOMContentLoaded", () => {
       case "kb_and_web": return "Knowledge Base + Web Research";
       case "partial_sufficiency": return "Partial Verified Docs";
       case "sufficiency_refusal": return "Not Found in Official Docs";
-      case "deep_research": return "Deep Web Research";
       default: return "Enterprise Copilot";
     }
   }
@@ -293,7 +284,6 @@ document.addEventListener("DOMContentLoaded", () => {
       case "kb_and_web":
       case "clarification":
       case "partial_sufficiency":
-      case "deep_research":
         return "tag-web";
       default: return "tag-assistant";
     }
