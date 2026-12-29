@@ -853,10 +853,11 @@ _PARTIAL_STREAM_ANS = ChatPromptTemplate.from_messages([
     ("system",
      "You are a concise enterprise documentation assistant.\n"
      "• Answer ONLY the Supported Parts listed below using the Verified Context, and cite every used URL verbatim under **Sources**.\n"
-     "• Do NOT mention, preview, or refuse any other parts of the user's question (they are handled in another step).\n"
+     "• Do NOT repeat, summarize, or re-explain anything listed under Already Answered Parts, and do NOT mention or refuse un-checked parts.\n"
      "• STRICT CODE & VALUE GROUNDING: NEVER write a fenced code block unless its pattern and arguments appear in Verified Context, and NEVER invent or extrapolate function parameters, keyword arguments, literal values, route paths, or code snippets not literally present in Verified Context; if no code block appears in Context, state only the documented facts.\n"
      "• Do NOT fill gaps from model memory, write plain prose without 【...】 markers, and stay under 160 words excluding Sources."),
     ("human",
+     "Already Answered Parts (do NOT repeat these):\n{already_answered}\n\n"
      "Supported Parts to Answer Now:\n{supported}\n\n"
      "Verified Context:\n{ctx}\n\n"
      "Reminder: Use ONLY code, arguments, and literal values literally present in Verified Context above."),
@@ -1333,6 +1334,7 @@ def stream_ask(question: str, use_cache: bool = True) -> Iterator[tuple[str, obj
         sup_lines = "\n".join(f"- {p['part']} (supported by {p['source']}, URL: {p['url']})" for p in kb_sup)
         early_buf: list[str] = []
         for chunk in (_PARTIAL_STREAM_ANS | power_llm() | StrOutputParser()).stream({
+            "already_answered": "— none —",
             "supported": sup_lines,
             "ctx": state.get("verified_context", ""),
         }):
@@ -1362,9 +1364,18 @@ def stream_ask(question: str, use_cache: bool = True) -> Iterator[tuple[str, obj
     followup_parts: list[str] = []
     if web_only_sup:
         web_lines = "\n".join(f"- {p['part']} (supported by {p['source']}, URL: {p['url']})" for p in web_only_sup)
+        web_tags = {f"[{p['source']}]" for p in web_only_sup}
+        web_only_blocks = [
+            blk
+            for blk in state.get("verified_context", "").split("\n\n---\n\n")
+            if any(blk.startswith(tag) for tag in web_tags)
+        ]
+        followup_ctx = "\n\n---\n\n".join(web_only_blocks) if web_only_blocks else state.get("verified_context", "")
+        already_lines = "\n".join(f"- {p['part']}" for p in kb_sup) if kb_sup else "— none —"
         web_raw = (_PARTIAL_STREAM_ANS | power_llm() | StrOutputParser()).invoke({
+            "already_answered": already_lines,
             "supported": web_lines,
-            "ctx": state.get("verified_context", ""),
+            "ctx": followup_ctx,
         })
         followup_ans = _clean_answer(web_raw, [p["url"] for p in web_only_sup])
         followup_parts.append(followup_ans)

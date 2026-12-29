@@ -562,3 +562,67 @@ def test_frontend_handles_partial_sufficiency_and_refusal():
     assert 'case "sufficiency_refusal"' in js
     assert "Partial Verified Docs" in js
     assert "Not Found in Official Docs" in js
+
+
+def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
+    main.clear_answer_cache()
+    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
+    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
+
+    class _FakeTavily:
+        def invoke(self, query):
+            return {
+                "results": [
+                    {
+                        "url": "https://react.dev/reference/eslint-plugin-react-hooks/lints/rules-of-hooks",
+                        "content": "React relies on Hook call order to preserve state between renders.",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda: _FakeTavily())
+
+    def _fast():
+        def _call(prompt_val):
+            txt = prompt_val.to_string()
+            if "[Web Source" in txt:
+                return json.dumps({
+                    "parts": [
+                        {
+                            "part": "Why must Hooks not run in loops?",
+                            "chunk": 1,
+                            "quote": "React relies on Hook call order to preserve state between renders.",
+                        }
+                    ]
+                })
+            return json.dumps({
+                "parts": [
+                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"},
+                    {"part": "Why must Hooks not run in loops?", "chunk": None, "quote": None},
+                ]
+            })
+
+        return RunnableLambda(_call)
+
+    captured_prompts = []
+
+    def _power():
+        def _call(prompt_val):
+            captured_prompts.append(prompt_val.to_string())
+            return "Scoped chunk answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+
+        return RunnableLambda(_call)
+
+    monkeypatch.setattr(main, "fast_llm", _fast)
+    monkeypatch.setattr(main, "power_llm", _power)
+
+    try:
+        list(main.stream_ask("What does useMemo cache and why must Hooks not run in loops?", use_cache=False))
+        assert len(captured_prompts) == 2
+        early_prompt, followup_prompt = captured_prompts
+        assert "[KB Source 1]" in early_prompt
+        assert "[Web Source 1]" in followup_prompt
+        assert "[KB Source 1]" not in followup_prompt
+        assert "What does useMemo cache?" in followup_prompt.split("Verified Context:")[0]
+    finally:
+        main.clear_answer_cache()
