@@ -465,12 +465,23 @@ _GUARD_PROMPT = ChatPromptTemplate.from_messages([
      "- Frontend: React 19.3 (react.dev), HTML, CSS, JavaScript, TypeScript\n"
      "- Backend & Data: FastAPI 0.168.5, Pydantic 2.14.4, Python 3.15.3, Express 5.3.0, Node.js 26.15.1, PostgreSQL 19.0\n"
      "- Tooling & Protocols: Git 2.98.0 and REST APIs / HTTP\n\n"
-     "ANY OTHER LANGUAGE OR TOPIC (Java, C, C++, C#, Go, Rust, PHP, Ruby, Swift, non-tech) IS STRICTLY OUT OF BOUNDS.\n\n"
+     "ANY OTHER LANGUAGE OR TOPIC (Java, C, C++, C#, Go, Rust, PHP, Ruby, Swift, non-tech, gaming) IS STRICTLY OUT OF BOUNDS.\n\n"
      "CLASSIFY INTO EXACTLY ONE WORD:\n"
      "- capability: Questions asking what technologies this assistant supports, or asking if it can answer a specific language (e.g. 'can it answer java', 'what do you support?', 'can you answer react?').\n"
-     "- relevant: Questions strictly about React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML tags (e.g. 'what is a div function', 'how to center a div'), CSS, Express, Node.js, PostgreSQL, REST APIs/HTTP, or Git.\n"
-     "- off_topic: ANY question about technologies outside our stack (e.g. Java, C, C++, Go, Rust) OR non-programming topics.\n\n"
-     "Reply ONLY with one word: capability, relevant, or off_topic."),
+     "- relevant: Clear developer questions clearly linked to React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML tags (e.g. 'what is a div function', 'how to center a div'), CSS, Express, Node.js, PostgreSQL, REST APIs/HTTP, or Git.\n"
+     "- clarify: Vague, underspecified, or ambiguous queries with no clear link to our supported stack (e.g. 'Tell how can i work round myself with controllers', 'how do I fix it?', 'my controller isn't working').\n"
+     "- off_topic: ANY question clearly about technologies outside our stack (e.g. Java, C, C++, Go, Rust) OR non-programming topics.\n\n"
+     "Reply ONLY with one word: capability, relevant, clarify, or off_topic."),
+    ("human", "{q}"),
+])
+
+_CLARIFY_PROMPT = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are DevCopilot, a specialized developer assistant for: React, FastAPI, Pydantic, Python, JavaScript, "
+     "TypeScript, HTML, CSS, Express, Node.js, PostgreSQL, Git, and REST APIs.\n"
+     "The user asked a vague or ambiguous question with no clear link to our supported stack.\n"
+     "Ask ONE concise clarifying question (under 65 words) offering 2-3 concrete interpretations within our supported stack "
+     "(for example Express/FastAPI route controllers or React controlled components if they said 'controllers'). Do NOT answer off-topic things like gaming hardware."),
     ("human", "{q}"),
 ])
 
@@ -496,13 +507,20 @@ def guardrail_node(state: PipelineState) -> dict:
         "div", "span", "react", "fastapi", "python", "javascript", "typescript",
         "html", "css", "usememo", "usecallback", "useeffect", "usestate", "useactionstate",
         "useformstatus", "useref", "usereducer", "usecontext", "suspense", "lazy", "hook", "hooks",
-        "component", "components", "jsx", "tsx", "pydantic", "basemodel", "endpoint", "depends", "apirouter",
-        "httpexception", "backgroundtasks", "streamingresponse", "lifespan", "asynccontextmanager",
-        "rest api", "http", "cors", "middleware", "git", "express", "node", "nodejs",
-        "postgresql", "postgres", "sql", "mvcc", "asyncio", "taskgroup"
+        "component", "components", "jsx", "tsx", "pydantic", "basemodel", "endpoint", "endpoints",
+        "depends", "apirouter", "router", "routers", "httpexception", "backgroundtasks",
+        "streamingresponse", "lifespan", "asynccontextmanager", "rest api", "rest", "http", "cors",
+        "middleware", "git", "rebase", "cherry-pick", "worktree", "express", "node", "nodejs",
+        "postgresql", "postgres", "sql", "mvcc", "btree", "gin", "primary key", "foreign key",
+        "asyncio", "taskgroup", "closure", "closures", "promise", "promises", "async", "await",
+        "flexbox", "grid", "memoization", "strictmode", "validator", "validators", "validation",
+        "json schema", "model_validate", "status code",
     ]
     unsupported_keywords = [
         "java", "c++", "c#", "golang", "rust", "php", "ruby", "swift", "kotlin", "cobol"
+    ]
+    ambiguous_vague_keywords = [
+        "controller", "controllers", "gamepad", "joystick", "console", "steam",
     ]
 
     # Fast deterministic gate BEFORE LLM call to avoid paying model latency on clear queries
@@ -511,11 +529,16 @@ def guardrail_node(state: PipelineState) -> dict:
     )
     has_unsupported = any(_contains_term(q_lower, u) for u in unsupported_keywords)
     has_supported = any(_contains_term(q_lower, w) for w in tech_keywords)
+    has_ambiguous_no_stack = (not has_supported) and any(
+        _contains_term(q_lower, a) for a in ambiguous_vague_keywords
+    )
 
     if has_supported and not has_capability_phrase and not has_unsupported:
         category = "relevant"
     elif has_unsupported and not has_capability_phrase and not has_supported:
         category = "off_topic"
+    elif has_ambiguous_no_stack and not has_capability_phrase:
+        category = "clarify"
     else:
         try:
             category = (_GUARD_PROMPT | fast_llm() | StrOutputParser()).invoke(
@@ -529,7 +552,7 @@ def guardrail_node(state: PipelineState) -> dict:
             elif has_supported:
                 category = "relevant"
             else:
-                category = "off_topic"
+                category = "clarify"
 
     if "capability" in category:
         try:
@@ -545,6 +568,21 @@ def guardrail_node(state: PipelineState) -> dict:
             "is_relevant": False,
             "answer": ans,
             "source": "capability",
+        }
+
+    if "clarify" in category or ("relevant" not in category and "off_topic" not in category):
+        try:
+            ans = (_CLARIFY_PROMPT | fast_llm() | StrOutputParser()).invoke({"q": q})
+        except Exception:
+            ans = (
+                "Your question doesn't clearly specify which technology from our supported stack you're working with. "
+                "Could you clarify what you'd like to build or debug—for example, **Express/FastAPI route handlers or controllers**, "
+                "**React controlled form inputs**, or another topic in **Python / JavaScript / TypeScript / PostgreSQL / Git**?"
+            )
+        return {
+            "is_relevant": False,
+            "answer": ans,
+            "source": "clarification",
         }
 
     if "relevant" in category:
@@ -769,7 +807,22 @@ def kb_answer_node(state: PipelineState) -> dict:
 
 # ━━━━━━━━━━━━━━━━━━  NODE 4 — TAVILY WEB SEARCH  ━━━━━━━━━━━
 
-def _fmt_tavily(raw) -> str:
+def _is_official_url(url: str) -> bool:
+    """Return True only when url hostname belongs strictly to _OFFICIAL_DOMAIN_SET."""
+    clean = (url or "").strip()
+    if not clean:
+        return False
+    host = re.sub(r"^https?://", "", clean).split("/")[0].split(":")[0].lower()
+    if host not in _OFFICIAL_DOMAIN_SET:
+        return False
+    if host == "developer.mozilla.org":
+        path_match = re.match(r"^https?://[^/]+/([^/]+)(?:/|$)", clean)
+        if path_match and path_match.group(1).lower() not in {"en-us", "docs", "en"}:
+            return False
+    return True
+
+
+def _fmt_tavily(raw, official_only: bool = False) -> str:
     if isinstance(raw, dict):
         if raw.get("error"):
             return f"Search error: {raw['error']}"
@@ -782,21 +835,26 @@ def _fmt_tavily(raw) -> str:
     parts = []
     for r in items:
         if isinstance(r, dict):
-            parts.append(f"[Web] {r.get('url', '')}\n{r.get('content', '')}")
-        else:
+            url = (r.get("url") or "").strip()
+            if official_only and not _is_official_url(url):
+                continue
+            parts.append(f"[Web] {url}\n{r.get('content', '')}")
+        elif not official_only:
             parts.append(str(r))
-    return "\n\n".join(parts) if parts else "No search results found."
+    if parts:
+        return "\n\n".join(parts)
+    return "No official documentation results found." if official_only else "No search results found."
 
 
-def official_tavily_tool() -> TavilySearch:
+def official_tavily_tool(max_results: int = 3) -> TavilySearch:
     """Create a Tavily search tool restricted strictly to official documentation domains."""
-    return TavilySearch(max_results=3, include_domains=OFFICIAL_DOMAINS)
+    return TavilySearch(max_results=max_results, include_domains=OFFICIAL_DOMAINS)
 
 
 def tavily_search_node(state: PipelineState) -> dict:
     try:
-        raw = TavilySearch(max_results=5).invoke(state["question"])
-        txt = _fmt_tavily(raw)
+        raw = official_tavily_tool(max_results=5).invoke(state["question"])
+        txt = _fmt_tavily(raw, official_only=True)
     except Exception as e:
         txt = f"Search error: {e}"
     return {"web_context": _trunc(txt, MAX_WEB_CTX)}
@@ -815,9 +873,16 @@ _WEB_EVAL = ChatPromptTemplate.from_messages([
 
 
 def web_evaluate_node(state: PipelineState) -> dict:
+    web_ctx = state.get("web_context", "")
+    if not _extract_context_urls(web_ctx) and not re.search(r"https?://\S+", web_ctx):
+        return {
+            "web_score": 1,
+            "web_score_detail": "No official web sources found → score=1/10",
+        }
+
     raw = (_WEB_EVAL | fast_llm() | StrOutputParser()).invoke({
         "q": state["question"],
-        "ctx": state.get("web_context", ""),
+        "ctx": web_ctx,
     })
     criteria = _extract_json(raw)
     true_count = sum(1 for v in criteria.values() if v is True)
@@ -845,7 +910,8 @@ def web_answer_node(state: PipelineState) -> dict:
         "kb": kb,
         "web": web,
     })
-    return {"answer": _clean_answer(raw, _extract_context_urls(kb)), "source": "kb_and_web"}
+    urls = list(dict.fromkeys(_extract_context_urls(kb) + re.findall(r"(?m)^\[Web\]\s*(https?://\S+)", web)))
+    return {"answer": _clean_answer(raw, urls), "source": "kb_and_web"}
 
 
 # ━━━━━━━━━━━━━━━━  NODE 7 — DEEP RESEARCH  ━━━━━━━━━━━━━━━━━
@@ -862,8 +928,8 @@ def deep_research_node(state: PipelineState) -> dict:
     ).strip()
 
     try:
-        raw = TavilySearch(max_results=5).invoke(refined)
-        txt = _fmt_tavily(raw)
+        raw = official_tavily_tool(max_results=5).invoke(refined)
+        txt = _fmt_tavily(raw, official_only=True)
     except Exception as e:
         txt = f"Deep search error: {e}"
 
@@ -878,12 +944,29 @@ _FINAL_ANS = ChatPromptTemplate.from_messages([
 ])
 
 
+def _is_empty_search_result(txt: str | None) -> bool:
+    s = (txt or "").strip()
+    return not s or s.startswith(("No official documentation", "No search results", "Search error:", "Deep search error:"))
+
+
 def final_answer_node(state: PipelineState) -> dict:
+    web_ctx = state.get("web_context")
+    deep_ctx = state.get("deep_context")
+    if (
+        state.get("kb_score", 0) < KB_SCORE_THRESHOLD
+        and _is_empty_search_result(web_ctx)
+        and _is_empty_search_result(deep_ctx)
+    ):
+        return {
+            "answer": "I couldn't find this in the official docs.",
+            "source": "sufficiency_refusal",
+        }
+
     # Reserve explicit budgets so full KB/Web contexts never crowd out deep_context
     budget_map = [
         ("KB Context", state.get("kb_context"), 1150),
-        ("Web Context", state.get("web_context"), 1150),
-        ("Deep Research", state.get("deep_context"), 2050),
+        ("Web Context", web_ctx, 1150),
+        ("Deep Research", deep_ctx, 2050),
     ]
     sections = [
         f"### {label}\n{_trunc(content, limit)}"
@@ -1120,10 +1203,7 @@ def official_tavily_search_node(state: PipelineState) -> dict:
                 continue
             url = (r.get("url") or "").strip()
             content = (r.get("content") or "").strip()
-            if not url or not content or url in seen_urls:
-                continue
-            host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0].lower()
-            if host not in _OFFICIAL_DOMAIN_SET:
+            if not url or not content or url in seen_urls or not _is_official_url(url):
                 continue
             seen_urls.add(url)
             parts.append(f"[Web Source {idx}] Official Web\nURL: {url}\n{_trunc(content, MAX_WEB_CHUNK_CTX)}")
@@ -1340,6 +1420,7 @@ def build_pipeline():
 
 _LABELS = {
     "guardrail":           "⛔ Guardrail",
+    "clarification":       "❓ Clarification Needed",
     "knowledge_base":      "📚 Knowledge Base",
     "kb_and_web":          "📚 KB + 🌐 Web",
     "deep_research":       "🔬 Deep Research",

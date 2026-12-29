@@ -141,16 +141,20 @@ document.addEventListener("DOMContentLoaded", () => {
     const tagClass = getRouteTagClass(data.source);
 
     let metaHtml = "";
-    if (data.source === "capability") {
+    if (data.source === "capability" || data.source === "clarification") {
+      const label = data.source === "clarification"
+        ? "Ambiguous Query — Clarification Requested"
+        : "Engine Capabilities &amp; Stacks";
+      const badge = data.source === "clarification" ? "Needs Clarification" : "Supported";
       metaHtml = `
         <div class="meta-status-card">
           <div class="meta-status-header">
             <span class="meta-route-tag">
-              <strong>Scope &amp; Intent:</strong> Engine Capabilities &amp; Stacks
+              <strong>Scope &amp; Intent:</strong> ${label}
             </span>
             <div class="meta-score-row">
               <span class="meta-score-pill">
-                Status: <strong>Supported</strong>
+                Status: <strong>${badge}</strong>
               </span>
               <span class="meta-score-pill">
                 Time: <strong>${data.duration}s</strong>
@@ -268,6 +272,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function formatRouteLabel(src) {
     switch (src) {
       case "guardrail": return "Scope Guardrail";
+      case "clarification": return "Clarification Needed";
       case "capability": return "Assistant Capabilities & Scope";
       case "knowledge_base": return "Knowledge Base Direct";
       case "kb_and_web": return "Knowledge Base + Web Research";
@@ -286,6 +291,7 @@ document.addEventListener("DOMContentLoaded", () => {
       case "capability": return "tag-route";
       case "knowledge_base": return "tag-route";
       case "kb_and_web":
+      case "clarification":
       case "partial_sufficiency":
       case "deep_research":
         return "tag-web";

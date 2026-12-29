@@ -758,3 +758,87 @@ def test_api_chat_uses_exact_only_answer_cache(monkeypatch):
         assert calls == 2
     finally:
         main.clear_answer_cache()
+
+
+def test_vague_controllers_query_asks_clarifying_question_instead_of_steam(monkeypatch):
+    def _clarifying_fast():
+        def _call(prompt_val):
+            txt = prompt_val.to_string()
+            if "intake gatekeeper" in txt:
+                return "clarify"
+            return "Could you clarify whether you mean Express/FastAPI route controllers or React controlled components?"
+
+        return RunnableLambda(_call)
+
+    monkeypatch.setattr(main, "fast_llm", _clarifying_fast)
+    res = main.guardrail_node({"question": "Tell how can i work round myself with controllers"})
+    assert res["is_relevant"] is False
+    assert res["source"] == "clarification"
+    assert "?" in res["answer"]
+
+    # Even if fast_llm fails or misses "clarify", ambiguous "controllers" without stack terms still clarifies
+    monkeypatch.setattr(main, "fast_llm", lambda: RunnableLambda(lambda _: (_ for _ in ()).throw(RuntimeError("offline"))))
+    res_fallback = main.guardrail_node({"question": "Tell how can i work round myself with controllers"})
+    assert res_fallback["is_relevant"] is False
+    assert res_fallback["source"] == "clarification"
+    assert "Express" in res_fallback["answer"] or "React" in res_fallback["answer"]
+
+
+def test_normal_short_questions_still_pass_guardrail(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "fast_llm",
+        lambda: RunnableLambda(lambda _: (_ for _ in ()).throw(AssertionError("clear short queries skip LLM"))),
+    )
+    for q in [
+        "What is a div?",
+        "What is a closure?",
+        "How does CORS work?",
+        "What is useMemo?",
+        "How does Depends work?",
+        "What is git rebase?",
+        "How do Promises work?",
+        "What is a primary key?",
+    ]:
+        res = main.guardrail_node({"question": q})
+        assert res == {"is_relevant": True}, f"Short question blocked unexpectedly: {q}"
+
+
+def test_legacy_web_path_rejects_non_official_sources(monkeypatch):
+    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", False)
+
+    class _FakeMixedTavily:
+        def invoke(self, query):
+            return {
+                "results": [
+                    {"url": "https://store.steampowered.com/app/12345/controllers", "content": "Steam controller setup guide."},
+                    {"url": "https://steamcommunity.com/sharedfiles/filedetails/?id=999", "content": "Use Big Picture mode."},
+                    {"url": "https://medium.com/random-blog/react-controllers", "content": "Blog post."},
+                ]
+            }
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda max_results=5: _FakeMixedTavily())
+    monkeypatch.setattr(main, "fast_llm", lambda: RunnableLambda(lambda _: "controllers query"))
+    monkeypatch.setattr(main, "power_llm", lambda: RunnableLambda(lambda _: (_ for _ in ()).throw(AssertionError("should refuse instead of hallucinating"))))
+
+    web_res = main.tavily_search_node({"question": "How do controllers work?"})
+    assert "steampowered.com" not in web_res["web_context"]
+    assert "steamcommunity.com" not in web_res["web_context"]
+    assert web_res["web_context"] == "No official documentation results found."
+
+    eval_res = main.web_evaluate_node({"question": "How do controllers work?", "web_context": web_res["web_context"]})
+    assert eval_res["web_score"] == 1
+
+    deep_res = main.deep_research_node({"question": "How do controllers work?"})
+    assert "steampowered.com" not in deep_res["deep_context"]
+    assert deep_res["deep_context"] == "No official documentation results found."
+
+    final_res = main.final_answer_node({
+        "question": "How do controllers work?",
+        "kb_score": 3,
+        "kb_context": "",
+        "web_context": web_res["web_context"],
+        "deep_context": deep_res["deep_context"],
+    })
+    assert final_res["source"] == "sufficiency_refusal"
+    assert final_res["answer"] == "I couldn't find this in the official docs."
