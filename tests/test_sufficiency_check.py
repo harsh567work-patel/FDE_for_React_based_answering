@@ -626,3 +626,53 @@ def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
         assert "What does useMemo cache?" in followup_prompt.split("Verified Context:")[0]
     finally:
         main.clear_answer_cache()
+
+
+def test_fast_path_unretrieved_code_escalates_to_deep_path(monkeypatch):
+    monkeypatch.setattr(main, "SUFFICIENCY_CHECK", True)
+    monkeypatch.setattr(main, "FAST_PATH_ROUTING", True)
+    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
+
+    class _EmptyTavily:
+        def invoke(self, query):
+            return {"results": []}
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda: _EmptyTavily())
+
+    def _fast():
+        def _call(prompt_val):
+            return json.dumps({
+                "parts": [
+                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"}
+                ]
+            })
+
+        return RunnableLambda(_call)
+
+    power_calls = 0
+
+    def _power():
+        def _call(prompt_val):
+            nonlocal power_calls
+            power_calls += 1
+            if power_calls % 2 == 1:
+                # Fast path invents unretrieved parameter, route, and helper symbol
+                return (
+                    '```python\n@app.get("/users/{username}")\ndef read_user(x: str = Path(..., min_length=3)):\n'
+                    "    return FakeHelper(x)\n```\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+                )
+            return "useMemo caches calculation results.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+
+        return RunnableLambda(_call)
+
+    monkeypatch.setattr(main, "fast_llm", _fast)
+    monkeypatch.setattr(main, "power_llm", _power)
+
+    res = main.build_pipeline().invoke({"question": "What does useMemo cache?"})
+    assert power_calls == 2
+    assert res["route_tier"] == "deep"
+    assert "FakeHelper" not in res["answer"]
+
+    events = list(main.stream_ask("What does useMemo cache?", use_cache=False))
+    statuses = [p for k, p in events if k == "status"]
+    assert any("switching to Deep Path" in str(s) for s in statuses)

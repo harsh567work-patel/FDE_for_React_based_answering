@@ -661,6 +661,76 @@ def _extract_context_urls(ctx: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"(?m)^URL:\s*(https?://\S+)", ctx)))
 
 
+_GROUNDING_BUILTIN_IGNORE = frozenset({
+    "app", "def", "async", "await", "return", "import", "from", "class", "for", "in",
+    "if", "else", "elif", "try", "except", "finally", "with", "as", "pass", "break",
+    "continue", "raise", "true", "false", "none", "null", "const", "let", "var",
+    "function", "export", "default", "str", "int", "float", "bool", "list", "dict",
+    "set", "tuple", "any", "void", "div", "span", "http", "https", "json", "api",
+    "url", "rest", "html", "css", "jsx", "tsx", "prev", "value", "state", "setstate",
+    "name", "id", "item", "items", "data", "error", "err", "req", "res", "next",
+    "self", "cls", "key", "keys", "index", "count", "setcount", "component", "props",
+    "children", "string", "number", "foo", "bar",
+})
+
+
+def _fast_path_answer_grounded(answer: str, kb_context: str) -> tuple[bool, list[str]]:
+    """Verify code identifiers, parameters, and literal values in a fast-path answer appear in kb_context."""
+    body = re.split(r"(?im)^(?:#{1,4}\s*|\*{2})?sources?(?:\*{2})?:?", answer, maxsplit=1)[0]
+    ctx_lower = _norm_ws(kb_context).lower()
+    ctx_compact = re.sub(r"\s+", "", ctx_lower)
+    missing: list[str] = []
+
+    fenced = re.findall(r"```[a-zA-Z0-9_-]*\n([\s\S]*?)```", body)
+    inline = [
+        s for s in re.findall(r"`([^`\n]+)`", body) if not s.startswith(("http://", "https://"))
+    ]
+    for seg in fenced + inline:
+        # Check keyword arguments (param=val)
+        for param, val in re.findall(
+            r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^,\s)\]}]+)", seg
+        ):
+            if param.lower() not in _GROUNDING_BUILTIN_IGNORE and param.lower() not in ctx_lower:
+                missing.append(f"param:{param}")
+            val_clean = val.strip("\"'")
+            if (
+                len(val_clean) >= 2
+                and val_clean.lower() not in _GROUNDING_BUILTIN_IGNORE
+                and re.search(r"[0-9a-zA-Z]", val_clean)
+                and val_clean.lower() not in ctx_compact
+            ):
+                missing.append(f"val:{val_clean}")
+
+        # Check route path strings inside code (e.g. "/users/{username}")
+        for route in re.findall(r'["\'](/[^"\'\s]{2,})["\']', seg):
+            if route.lower() not in ctx_compact:
+                missing.append(f"route:{route}")
+
+        # Strip string literals before scanning code identifiers so route words aren't double-counted
+        seg_no_strings = re.sub(r'"[^"]*"|\'[^\']*\'', " ", seg)
+
+        # Check multi-digit numeric literals in code (e.g. 1000, 422)
+        for num_lit in re.findall(r"(?<![a-zA-Z0-9_])(\d{2,})(?![a-zA-Z0-9_])", seg_no_strings):
+            if num_lit not in ctx_compact:
+                missing.append(f"val:{num_lit}")
+
+        # Check meaningful code symbols (snake_case, PascalCase, useXxx hooks, function calls)
+        for ident in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]{2,})\b", seg_no_strings):
+            if ident.lower() in _GROUNDING_BUILTIN_IGNORE:
+                continue
+            is_symbol = (
+                "_" in ident
+                or ident.startswith("use")
+                or bool(re.match(r"^[A-Z][a-zA-Z0-9]+$", ident))
+                or bool(re.search(rf"\b{re.escape(ident)}\s*\(", seg_no_strings))
+            )
+            if is_symbol and ident.lower() not in ctx_lower:
+                missing.append(f"ident:{ident}")
+
+    deduped = list(dict.fromkeys(missing))
+    return len(deduped) == 0, deduped
+
+
 def kb_answer_node(state: PipelineState) -> dict:
     ctx = state["kb_context"]
     raw = (_KB_ANS | power_llm() | StrOutputParser()).invoke({
@@ -1178,6 +1248,15 @@ def route_web(state: PipelineState) -> str:
     return "web_answer" if state.get("web_score", 0) >= WEB_SCORE_THRESHOLD else "deep_research"
 
 
+def route_fast_answer(state: PipelineState) -> str:
+    """Escalate a fast-path answer to the deep path if code/params/values aren't grounded in KB."""
+    if SUFFICIENCY_CHECK and FAST_PATH_ROUTING:
+        grounded, _ = _fast_path_answer_grounded(state.get("answer", ""), state.get("kb_context", ""))
+        if not grounded:
+            return "kb_sufficiency"
+    return END
+
+
 # ━━━━━━━━━━━━━━━━━━━  GRAPH ASSEMBLY  ━━━━━━━━━━━━━━━━━━━━━━
 
 def build_pipeline():
@@ -1218,7 +1297,7 @@ def build_pipeline():
     g.add_edge("web_sufficiency", "sufficiency_answer")
     g.add_edge("sufficiency_answer", END)
 
-    g.add_edge("kb_answer", END)
+    g.add_conditional_edges("kb_answer", route_fast_answer, {"kb_sufficiency": "kb_sufficiency", END: END})
 
     g.add_edge("tavily_search", "web_evaluate")
 
@@ -1280,13 +1359,22 @@ def stream_ask(question: str, use_cache: bool = True) -> Iterator[tuple[str, obj
             {"q": question, "ctx": state["kb_context"]}
         ):
             buf.append(chunk)
-            yield ("token", chunk)
+            if not SUFFICIENCY_CHECK:
+                yield ("token", chunk)
         final_ans = _clean_answer("".join(buf), _extract_context_urls(state["kb_context"]))
-        state.update({"answer": final_ans, "source": "knowledge_base"})
-        if use_cache:
-            store_cached_answer(question, dict(state))
-        yield ("done", dict(state))
-        return
+        if SUFFICIENCY_CHECK and FAST_PATH_ROUTING:
+            grounded, missing_tokens = _fast_path_answer_grounded(final_ans, state["kb_context"])
+            if not grounded:
+                yield ("status", f"⚠️ Fast path used unretrieved code/values ({', '.join(missing_tokens[:3])}) → switching to Deep Path")
+                next_node = "kb_sufficiency"
+            else:
+                yield ("token", final_ans)
+        if next_node == "kb_answer":
+            state.update({"answer": final_ans, "source": "knowledge_base"})
+            if use_cache:
+                store_cached_answer(question, dict(state))
+            yield ("done", dict(state))
+            return
 
     if not SUFFICIENCY_CHECK:
         yield ("status", "🌐 Standard Web Fallback")
