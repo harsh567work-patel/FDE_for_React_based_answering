@@ -363,11 +363,11 @@ def _detect_lang_and_version(question: str, kb_context: str = "") -> tuple[str, 
 
 
 def _cache_norm_question(question: str) -> str:
-    return re.sub(r"[^\w\s]", " ", question.lower()).strip()
+    return " ".join(re.sub(r"[^\w\s]", " ", question.lower()).split())
 
 
-def lookup_cached_answer(question: str) -> dict | None:
-    """Return a cached verified result only when language, version, and meaning closely match."""
+def lookup_cached_answer(question: str, exact_only: bool = False) -> dict | None:
+    """Return a cached verified result for exact normalized matches (or close matches if exact_only=False)."""
     if not ENABLE_ANSWER_CACHE:
         return None
     bucket_key = _detect_lang_and_version(question)
@@ -376,13 +376,18 @@ def lookup_cached_answer(question: str) -> dict | None:
         return None
 
     norm_q = _cache_norm_question(question)
+    for entry in entries:
+        if entry["norm_q"] == norm_q:
+            return {**entry["result"], "cache_hit": True, "route_tier": "cache"}
+
+    if exact_only:
+        return None
+
     q_tokens = _tokenize(question) or set(norm_q.split())
     best_entry = None
     best_sim = 0.0
 
     for entry in entries:
-        if entry["norm_q"] == norm_q:
-            return {**entry["result"], "cache_hit": True, "route_tier": "cache"}
         if not q_tokens or not entry["tokens"]:
             continue
         union = q_tokens | entry["tokens"]

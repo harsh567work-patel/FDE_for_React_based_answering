@@ -27,6 +27,8 @@ from main import (  # noqa: E402
     POWER_MODEL,
     WEB_SCORE_THRESHOLD,
     build_pipeline,
+    lookup_cached_answer,
+    store_cached_answer,
     vs,
 )
 
@@ -100,20 +102,7 @@ def get_status():
         ],
     }
 
-@app.post("/api/chat", response_model=ChatResponse)
-def chat_endpoint(req: ChatRequest):
-    """Processes user queries through the guardrail -> Qdrant -> eval -> Tavily pipeline."""
-    q = req.question.strip()
-    if not q:
-        raise HTTPException(status_code=400, detail="Question cannot be empty.")
-
-    t0 = time.time()
-    try:
-        result = pipeline.invoke({"question": q})
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Pipeline error: {str(exc)}")
-    duration = round(time.time() - t0, 2)
-
+def _to_chat_response(q: str, result: dict, duration: float) -> ChatResponse:
     return ChatResponse(
         question=q,
         answer=result.get("answer", "No answer generated."),
@@ -123,8 +112,29 @@ def chat_endpoint(req: ChatRequest):
         web_score=result.get("web_score"),
         web_score_detail=result.get("web_score_detail"),
         duration=duration,
-        timestamp=time.time()
+        timestamp=time.time(),
     )
+
+
+@app.post("/api/chat", response_model=ChatResponse)
+def chat_endpoint(req: ChatRequest):
+    """Processes user queries through exact cache lookup or the LangGraph RAG pipeline."""
+    q = req.question.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    t0 = time.time()
+    cached = lookup_cached_answer(q, exact_only=True)
+    if cached is not None:
+        return _to_chat_response(q, cached, round(time.time() - t0, 2))
+
+    try:
+        result = pipeline.invoke({"question": q})
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Pipeline error: {str(exc)}")
+    store_cached_answer(q, result)
+    duration = round(time.time() - t0, 2)
+    return _to_chat_response(q, result, duration)
 
 # Static files will be mounted at root
 static_dir = os.path.join(WORKSPACE_DIR, "static")

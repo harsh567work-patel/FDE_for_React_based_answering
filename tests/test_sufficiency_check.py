@@ -712,3 +712,49 @@ def test_official_web_preserves_explanation_past_820_chars_without_loosening_quo
         'Each handler calls `setTasks` without "prop drilling" in a component\'s tree.', 1, md_chunks
     )
     assert main._verify_quote_in_chunk("fabricated prop drilling explanation", 1, md_chunks) is False
+
+
+def test_api_chat_uses_exact_only_answer_cache(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import server
+
+    main.clear_answer_cache()
+    calls = 0
+
+    class _FakePipeline:
+        def invoke(self, payload):
+            nonlocal calls
+            calls += 1
+            return {
+                "answer": f"Verified answer #{calls}.\n\n**Sources**\n- https://react.dev/reference/react/useMemo",
+                "source": "knowledge_base",
+                "kb_score": 9,
+                "kb_score_detail": "avg_composite=0.800",
+                "kb_context": "[KB Source 1] React v19.3",
+                "unanswered_parts": [],
+                "timed_out_parts": [],
+            }
+
+    monkeypatch.setattr(server, "pipeline", _FakePipeline())
+    client = TestClient(server.app)
+    try:
+        r1 = client.post("/api/chat", json={"question": "What does useMemo cache in React?"})
+        assert r1.status_code == 200
+        assert calls == 1
+        assert "Verified answer #1." in r1.json()["answer"]
+
+        # Exact normalized repeat (case, punctuation, extra whitespace) hits cache without invoking pipeline
+        r2 = client.post("/api/chat", json={"question": "  what does usememo   cache in react  "})
+        assert r2.status_code == 200
+        assert calls == 1
+        assert r2.json()["answer"] == r1.json()["answer"]
+
+        # Paraphrase with high token overlap must NOT hit exact_only cache in /api/chat
+        assert main.lookup_cached_answer("What does React useMemo cache?", exact_only=False) is not None
+        assert main.lookup_cached_answer("What does React useMemo cache?", exact_only=True) is None
+        r3 = client.post("/api/chat", json={"question": "What does React useMemo cache?"})
+        assert r3.status_code == 200
+        assert calls == 2
+    finally:
+        main.clear_answer_cache()
