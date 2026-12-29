@@ -495,8 +495,8 @@ def guardrail_node(state: PipelineState) -> dict:
     tech_keywords = [
         "div", "span", "react", "fastapi", "python", "javascript", "typescript",
         "html", "css", "usememo", "usecallback", "useeffect", "usestate", "useactionstate",
-        "useformstatus", "useref", "usereducer", "usecontext", "suspense", "lazy", "hook",
-        "component", "pydantic", "basemodel", "endpoint", "depends", "apirouter",
+        "useformstatus", "useref", "usereducer", "usecontext", "suspense", "lazy", "hook", "hooks",
+        "component", "components", "jsx", "tsx", "pydantic", "basemodel", "endpoint", "depends", "apirouter",
         "httpexception", "backgroundtasks", "streamingresponse", "lifespan", "asynccontextmanager",
         "rest api", "http", "cors", "middleware", "git", "express", "node", "nodejs",
         "postgresql", "postgres", "sql", "mvcc", "asyncio", "taskgroup"
