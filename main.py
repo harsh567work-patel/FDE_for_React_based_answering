@@ -44,10 +44,11 @@ WEB_SCORE_THRESHOLD = 6        # ≥ 6 → answer from KB + web
 KB_TOP_K            = 6        # diverse chunks passed to answer LLM
 KB_CANDIDATE_K      = 16       # candidate pool fetched from Qdrant
 
-MAX_KB_CTX    = 5600           # chars sent to answer LLM (preserves all 6 source headers + URLs)
-MAX_CHUNK_CTX = 820            # per-chunk body cap so later sources aren't truncated
-MAX_WEB_CTX   = 3500
-MAX_DEEP_CTX  = 4500
+MAX_KB_CTX        = 5600           # chars sent to answer LLM (preserves all 6 source headers + URLs)
+MAX_CHUNK_CTX     = 820            # per-chunk body cap so later sources aren't truncated
+MAX_WEB_CHUNK_CTX = 1400           # per-web-snippet cap so intro headers don't clip key sentences
+MAX_WEB_CTX       = 3500
+MAX_DEEP_CTX      = 4500
 
 PINNED_VERSIONS: dict[str, str] = {
     "react": "19.3",
@@ -260,12 +261,29 @@ def _extract_numbered_chunks(ctx: str, label_prefix: str = "KB Source") -> dict[
     return chunks
 
 
+def _norm_quote_text(text: str) -> str:
+    """Normalize whitespace, typographic quotes/dashes, and markdown punctuation escapes for verbatim matching."""
+    cleaned = (
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .replace("\u00a0", " ")
+        .replace("\u202f", " ")
+    )
+    cleaned = re.sub(r"\\+([`*_{}\[\]()#+\-.!~<>\"'])", r"\1", cleaned)
+    cleaned = re.sub(r"\\+", " ", cleaned)
+    return _norm_ws(cleaned)
+
+
 def _verify_quote_in_chunk(
     quote: str | None,
     chunk_num: int | str | None,
     chunks: dict[int, dict[str, str]],
 ) -> bool:
-    """Confirm quote appears verbatim (ignoring whitespace) inside the specified chunk."""
+    """Confirm quote appears verbatim (ignoring whitespace/punctuation style) inside the specified chunk."""
     if not isinstance(quote, str) or chunk_num is None or isinstance(chunk_num, bool):
         return False
     try:
@@ -274,10 +292,10 @@ def _verify_quote_in_chunk(
         return False
     if idx not in chunks:
         return False
-    norm_quote = _norm_ws(quote)
+    norm_quote = _norm_quote_text(quote)
     if len(norm_quote) < 4:
         return False
-    return norm_quote in _norm_ws(chunks[idx]["body"])
+    return norm_quote in _norm_quote_text(chunks[idx]["body"])
 
 
 # ━━━━━━━━━━━━━━  FAST/DEEP ROUTING + LANG/VERSION CACHE  ━━━━
@@ -882,8 +900,10 @@ def final_answer_node(state: PipelineState) -> dict:
 _KB_SUFFICIENCY_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You are a strict documentation evidence grader.\n"
-     "Split the user question into at most 4 distinct sub-parts. For comparisons ('A vs B', 'how do A and B differ'), "
-     "emit separate parts for A and B rather than adding a redundant 'what are the differences' meta-part.\n"
+     "Split the user question into at most 4 distinct sub-parts. For comparisons or contrasts ('A vs B', "
+     "'how do A and B differ', 'combine A with B instead of C'), split into separate focused sub-parts per documented concept "
+     "(for example 'when to combine useReducer with useContext' and 'when to use useReducer vs useState') "
+     "rather than one combined clause or redundant meta-part.\n"
      "For each part, check ONLY the provided Context and return the 1-based [KB Source N] chunk number and an EXACT verbatim "
      "quote copied character-for-character from that chunk that answers the part, or null if not supported.\n"
      "Reply ONLY with valid JSON matching this schema:\n"
@@ -1101,7 +1121,7 @@ def official_tavily_search_node(state: PipelineState) -> dict:
             if host not in _OFFICIAL_DOMAIN_SET:
                 continue
             seen_urls.add(url)
-            parts.append(f"[Web Source {idx}] Official Web\nURL: {url}\n{_trunc(content, MAX_CHUNK_CTX)}")
+            parts.append(f"[Web Source {idx}] Official Web\nURL: {url}\n{_trunc(content, MAX_WEB_CHUNK_CTX)}")
             idx += 1
 
     web_ctx = _trunc("\n\n---\n\n".join(parts), MAX_KB_CTX) if parts else ""

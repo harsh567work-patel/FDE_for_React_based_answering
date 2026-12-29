@@ -676,3 +676,39 @@ def test_fast_path_unretrieved_code_escalates_to_deep_path(monkeypatch):
     events = list(main.stream_ask("What does useMemo cache?", use_cache=False))
     statuses = [p for k, p in events if k == "status"]
     assert any("switching to Deep Path" in str(s) for s in statuses)
+
+
+def test_official_web_preserves_explanation_past_820_chars_without_loosening_quotes(monkeypatch):
+    long_content = ("Intro nav header. " * 48) + "Put both tasks state and dispatch into context to avoid prop drilling."
+
+    class _FakeTavily:
+        def invoke(self, query):
+            return {
+                "results": [
+                    {"url": "https://react.dev/learn/scaling-up-with-reducer-and-context", "content": long_content}
+                ]
+            }
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda: _FakeTavily())
+    res = main.official_tavily_search_node({
+        "question": "When combine useReducer with useContext?",
+        "unanswered_parts": ["When combine useReducer with useContext?"],
+    })
+    chunks = main._extract_numbered_chunks(res["web_context"], "Web Source")
+    assert main._verify_quote_in_chunk(
+        "Put both tasks state and dispatch into context to avoid prop drilling.", 1, chunks
+    )
+    assert main._verify_quote_in_chunk("paraphrased ungrounded claim", 1, chunks) is False
+    assert "instead of" in main._KB_SUFFICIENCY_PROMPT.messages[0].prompt.template
+
+    # Curly quotes and escaped markdown punctuation from Tavily .md results match verbatim ASCII quotes
+    md_chunks = {
+        1: {
+            "url": "https://react.dev/learn/scaling-up-with-reducer-and-context",
+            "body": "Each handler calls \\`setTasks\\` without \u201cprop drilling\u201d in a component\u2019s tree.",
+        }
+    }
+    assert main._verify_quote_in_chunk(
+        'Each handler calls `setTasks` without "prop drilling" in a component\'s tree.', 1, md_chunks
+    )
+    assert main._verify_quote_in_chunk("fabricated prop drilling explanation", 1, md_chunks) is False
