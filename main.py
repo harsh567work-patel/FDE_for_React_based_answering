@@ -53,6 +53,27 @@ from cache import (
     store_cached_answer as store_cached_answer,
 )
 from knowledge_base.vector_store import init_vector_store
+from routing import (
+    _MULTIPART_RE as _MULTIPART_RE,
+)
+from routing import (
+    _is_multi_part_question as _is_multi_part_question,
+)
+from routing import (
+    _should_use_fast_path as _should_use_fast_path,
+)
+from routing import (
+    route_fast_answer as route_fast_answer,
+)
+from routing import (
+    route_guardrail as route_guardrail,
+)
+from routing import (
+    route_kb as route_kb,
+)
+from routing import (
+    route_kb_sufficiency as route_kb_sufficiency,
+)
 
 load_dotenv()
 
@@ -283,48 +304,6 @@ def _verify_quote_in_chunk(
     if len(norm_quote) < 4:
         return False
     return norm_quote in _norm_quote_text(chunks[idx]["body"])
-
-
-# ━━━━━━━━━━━━━━  FAST/DEEP ROUTING  ━━━━━━━━━━━━━━━━━━━━━━━━━
-
-_MULTIPART_RE = re.compile(
-    r"\b(?:compare|differentiate|difference\s+between|vs\.?|versus|both|respectively)\b"
-    r"|\b(?:and\s+(?:how|what|why|when|where|which|does|do|can|is|are|should|what's)|also|in\s+addition|plus)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_multi_part_question(question: str) -> bool:
-    """Simple deterministic rules for detecting compound or multi-part questions."""
-    q = question.strip()
-    if q.count("?") > 1:
-        return True
-    if ";" in q and len([c for c in q.split(";") if c.strip()]) > 1:
-        return True
-    if _MULTIPART_RE.search(q):
-        return True
-    # Only count distinct non-overlapping ecosystem groups so "Python asyncio" or "React JSX" stays single-topic
-    techs = set(_detect_technologies(q))
-    if "python" in techs and ("fastapi" in techs or "pydantic" in techs):
-        techs.discard("python")
-    if "javascript" in techs and ("react" in techs or "nodejs" in techs or "express" in techs):
-        techs.discard("javascript")
-    if "nodejs" in techs and "express" in techs:
-        techs.discard("nodejs")
-    if len(techs) > 1:
-        return True
-    return len(q.split()) > 22
-
-
-def _should_use_fast_path(state: PipelineState) -> bool:
-    """Use fast path when retrieval is strong/well-matched and question is single-part."""
-    if not FAST_PATH_ROUTING:
-        return False
-    if state.get("kb_score", 0) < KB_SCORE_THRESHOLD:
-        return False
-    if state.get("kb_top_kw", 0.0) < MIN_FAST_KW:
-        return False
-    return not _is_multi_part_question(state["question"])
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━  NODE 1 — GUARDRAIL  ━━━━━━━━━━━━━━
@@ -1040,31 +1019,6 @@ def sufficiency_answer_node(state: PipelineState) -> dict:
     else:
         src = "kb_and_web" if used_web else "knowledge_base"
     return {"answer": ans, "source": src, "route_tier": state.get("route_tier", "deep")}
-
-
-# ━━━━━━━━━━━━━━━━━━━━━  ROUTING  ━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-def route_guardrail(state: PipelineState) -> str:
-    return "kb_search" if state.get("is_relevant") else END
-
-
-def route_kb(state: PipelineState) -> str:
-    return "kb_answer" if _should_use_fast_path(state) else "kb_sufficiency"
-
-
-def route_kb_sufficiency(state: PipelineState) -> str:
-    if not state.get("unanswered_parts") and state.get("supported_parts"):
-        return "sufficiency_answer"
-    return "official_tavily_search"
-
-
-def route_fast_answer(state: PipelineState) -> str:
-    """Escalate a fast-path answer to the deep path if code/params/values aren't grounded in KB."""
-    if FAST_PATH_ROUTING:
-        grounded, _ = _fast_path_answer_grounded(state.get("answer", ""), state.get("kb_context", ""))
-        if not grounded:
-            return "kb_sufficiency"
-    return END
 
 
 # ━━━━━━━━━━━━━━━━━━━  GRAPH ASSEMBLY  ━━━━━━━━━━━━━━━━━━━━━━
