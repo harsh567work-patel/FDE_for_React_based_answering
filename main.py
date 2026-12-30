@@ -25,6 +25,33 @@ from langchain_groq import ChatGroq
 from langchain_tavily import TavilySearch
 from langgraph.graph import END, StateGraph
 
+from cache import (
+    _ANSWER_CACHE as _ANSWER_CACHE,
+)
+from cache import (
+    _TECH_SIGNATURES as _TECH_SIGNATURES,
+)
+from cache import (
+    PINNED_VERSIONS as PINNED_VERSIONS,
+)
+from cache import (
+    _cache_norm_question as _cache_norm_question,
+)
+from cache import (
+    _detect_lang_and_version as _detect_lang_and_version,
+)
+from cache import (
+    _detect_technologies as _detect_technologies,
+)
+from cache import (
+    clear_answer_cache as clear_answer_cache,
+)
+from cache import (
+    lookup_cached_answer as lookup_cached_answer,
+)
+from cache import (
+    store_cached_answer as store_cached_answer,
+)
 from knowledge_base.vector_store import init_vector_store
 
 load_dotenv()
@@ -45,22 +72,6 @@ KB_CANDIDATE_K      = 16       # candidate pool fetched from Qdrant
 MAX_KB_CTX        = 5600           # chars sent to answer LLM (preserves all 6 source headers + URLs)
 MAX_CHUNK_CTX     = 820            # per-chunk body cap so later sources aren't truncated
 MAX_WEB_CHUNK_CTX = 1400           # per-web-snippet cap so intro headers don't clip key sentences
-
-PINNED_VERSIONS: dict[str, str] = {
-    "react": "19.3",
-    "fastapi": "0.168.5",
-    "pydantic": "2.14.4",
-    "python": "3.15.3",
-    "typescript": "6.0",
-    "express": "5.3.0",
-    "nodejs": "26.15.1",
-    "postgresql": "19.0",
-    "git": "2.98.0",
-    "javascript": "es2026",
-    "html": "living",
-    "css": "living",
-    "rest": "rfc9110",
-}
 
 OFFICIAL_DOMAINS = [
     "react.dev",
@@ -274,129 +285,13 @@ def _verify_quote_in_chunk(
     return norm_quote in _norm_quote_text(chunks[idx]["body"])
 
 
-# ━━━━━━━━━━━━━━  FAST/DEEP ROUTING + LANG/VERSION CACHE  ━━━━
-
-_TECH_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("react", ("react", "usememo", "usecallback", "useeffect", "usestate", "useref", "usereducer", "usecontext", "useactionstate", "useformstatus", "jsx", "tsx", "suspense", "fibernode")),
-    ("fastapi", ("fastapi", "apirouter", "depends", "httpexception", "backgroundtasks", "streamingresponse", "lifespan", "starlette", "uvicorn")),
-    ("pydantic", ("pydantic", "basemodel", "field_validator", "model_validator", "typeadapter")),
-    ("python", ("python", "asyncio", "taskgroup", "asynccontextmanager", "cpython", "pytest", "pip")),
-    ("typescript", ("typescript", "tsconfig", "interface", "keyof")),
-    ("javascript", ("javascript", "ecmascript", "promise", "closure")),
-    ("express", ("express", "expressjs", "router")),
-    ("nodejs", ("node.js", "nodejs", "node", "npm")),
-    ("postgresql", ("postgresql", "postgres", "psql", "mvcc", "btree", "gin")),
-    ("git", ("git", "rebase", "cherry-pick", "worktree")),
-    ("html", ("html", "div", "span")),
-    ("css", ("css", "flexbox", "grid")),
-    ("rest", ("rest api", "http", "cors", "status code")),
-)
+# ━━━━━━━━━━━━━━  FAST/DEEP ROUTING  ━━━━━━━━━━━━━━━━━━━━━━━━━
 
 _MULTIPART_RE = re.compile(
     r"\b(?:compare|differentiate|difference\s+between|vs\.?|versus|both|respectively)\b"
     r"|\b(?:and\s+(?:how|what|why|when|where|which|does|do|can|is|are|should|what's)|also|in\s+addition|plus)\b",
     re.IGNORECASE,
 )
-
-# Cache bucketed strictly by (language_key, version_key) -> list of entries
-_ANSWER_CACHE: dict[tuple[str, str], list[dict]] = {}
-
-
-def clear_answer_cache() -> None:
-    """Clear the in-memory verified answer cache."""
-    _ANSWER_CACHE.clear()
-
-
-def _detect_technologies(question: str) -> list[str]:
-    ql = question.lower()
-    hits = [tech for tech, kws in _TECH_SIGNATURES if any(_contains_term(ql, kw) for kw in kws)]
-    return hits
-
-
-def _detect_lang_and_version(question: str, kb_context: str = "") -> tuple[str, str]:
-    """Infer canonical (language, version) key so stale versions/other languages never collide."""
-    ql = question.lower()
-    techs = _detect_technologies(question)
-    if not techs and kb_context:
-        kl = kb_context.lower()
-        techs = [t for t in PINNED_VERSIONS if _contains_term(kl, t)]
-    lang_key = "+".join(sorted(dict.fromkeys(techs))) if techs else "general"
-
-    # Extract explicit version from question (e.g. "React 18", "Python 3.12", "Pydantic v1", "Express 5")
-    ver_matches = re.findall(
-        r"\b(?:react|fastapi|pydantic|python|typescript|express|node(?:\.js|js)?|postgres(?:ql)?|git)\s+v?(\d+(?:\.\d+){0,2})\b",
-        ql,
-    )
-    if not ver_matches:
-        ver_matches = re.findall(r"\bv(\d+(?:\.\d+){1,2})\b", ql)
-    if ver_matches:
-        version_key = "+".join(ver_matches)
-    elif techs:
-        version_key = "+".join(PINNED_VERSIONS.get(t, "latest") for t in sorted(dict.fromkeys(techs)))
-    else:
-        version_key = "latest"
-    return lang_key, version_key
-
-
-def _cache_norm_question(question: str) -> str:
-    return " ".join(re.sub(r"[^\w\s]", " ", question.lower()).split())
-
-
-def lookup_cached_answer(question: str, exact_only: bool = False) -> dict | None:
-    """Return a cached verified result for exact normalized matches (or close matches if exact_only=False)."""
-    if not ENABLE_ANSWER_CACHE:
-        return None
-    bucket_key = _detect_lang_and_version(question)
-    entries = _ANSWER_CACHE.get(bucket_key)
-    if not entries:
-        return None
-
-    norm_q = _cache_norm_question(question)
-    for entry in entries:
-        if entry["norm_q"] == norm_q:
-            return {**entry["result"], "cache_hit": True, "route_tier": "cache"}
-
-    if exact_only:
-        return None
-
-    q_tokens = _tokenize(question) or set(norm_q.split())
-    best_entry = None
-    best_sim = 0.0
-
-    for entry in entries:
-        if not q_tokens or not entry["tokens"]:
-            continue
-        union = q_tokens | entry["tokens"]
-        sim = len(q_tokens & entry["tokens"]) / len(union) if union else 0.0
-        if sim >= 0.85 and sim > best_sim:
-            best_sim = sim
-            best_entry = entry
-
-    if best_entry is not None:
-        return {**best_entry["result"], "cache_hit": True, "route_tier": "cache"}
-    return None
-
-
-def store_cached_answer(question: str, result: dict) -> None:
-    """Cache only completely verified, non-error answers keyed by (language, version)."""
-    if not ENABLE_ANSWER_CACHE:
-        return
-    src = result.get("source", "")
-    ans = (result.get("answer") or "").strip()
-    if not ans or src in {"error", "guardrail", "capability", "sufficiency_refusal", "partial_sufficiency"}:
-        return
-    if result.get("unanswered_parts") or result.get("timed_out_parts"):
-        return
-
-    bucket_key = _detect_lang_and_version(question, result.get("kb_context", ""))
-    norm_q = _cache_norm_question(question)
-    tokens = _tokenize(question) or set(norm_q.split())
-    bucket = _ANSWER_CACHE.setdefault(bucket_key, [])
-    for existing in bucket:
-        if existing["norm_q"] == norm_q:
-            existing["result"] = dict(result)
-            return
-    bucket.append({"norm_q": norm_q, "tokens": tokens, "result": dict(result)})
 
 
 def _is_multi_part_question(question: str) -> bool:
