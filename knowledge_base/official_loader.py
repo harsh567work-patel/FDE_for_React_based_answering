@@ -12,33 +12,40 @@ import requests
 from bs4 import BeautifulSoup, Tag
 from langchain_core.documents import Document
 
-from knowledge_base.vector_store import COLLECTION_NAME, VECTOR_SIZE, init_vector_store
+from knowledge_base.vector_store import (
+    COLLECTION_NAME,
+    VECTOR_SIZE,
+    get_qdrant_client,
+    init_vector_store,
+)
 
 APPROVED_SOURCES: dict[str, dict] = {
-    "react": {
-        "technology": "React",
-        "version": "19.3",
+    "go": {
+        "technology": "Go",
+        "version": "1.24",
         "tier": 1,
         "urls": [
-            "https://react.dev/reference/react/useMemo",
-            "https://react.dev/reference/react/useCallback",
-            "https://react.dev/reference/react/useState",
-            "https://react.dev/learn/queueing-a-series-of-state-updates",
-            "https://react.dev/reference/react/useEffect",
-            "https://react.dev/reference/react/StrictMode",
-            "https://react.dev/reference/rules/rules-of-hooks",
-            "https://react.dev/learn/scaling-up-with-reducer-and-context",
-            "https://react.dev/learn/extracting-state-logic-into-a-reducer",
-            "https://react.dev/reference/react/useReducer",
-            "https://react.dev/reference/react/useRef",
-            "https://react.dev/learn/referencing-values-with-refs",
-            "https://react.dev/learn/rendering-lists",
-            "https://react.dev/reference/react-dom/components/common",
-            "https://react.dev/learn/writing-markup-with-jsx",
-            "https://react.dev/reference/react/Suspense",
-            "https://react.dev/reference/react/lazy",
-            "https://react.dev/reference/react/useActionState",
-            "https://react.dev/reference/react-dom/hooks/useFormStatus",
+            "https://go.dev/doc/effective_go",
+            "https://go.dev/ref/mem",
+            "https://go.dev/doc/tutorial/database-access",
+            "https://pkg.go.dev/net/http",
+            "https://pkg.go.dev/context",
+            "https://pkg.go.dev/sync",
+            "https://pkg.go.dev/database/sql",
+        ],
+    },
+    "java": {
+        "technology": "Java & Spring Boot",
+        "version": "21",
+        "tier": 1,
+        "urls": [
+            "https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html",
+            "https://docs.oracle.com/en/java/javase/21/core/concurrency.html",
+            "https://docs.oracle.com/en/java/javase/26/",
+            "https://docs.spring.io/spring-boot/reference/web/servlet.html",
+            "https://docs.spring.io/spring-boot/reference/data/sql.html",
+            "https://docs.spring.io/spring-boot/reference/web/spring-security.html",
+            "https://docs.spring.io/spring-boot/reference/actuator/index.html",
         ],
     },
     "fastapi": {
@@ -90,22 +97,6 @@ APPROVED_SOURCES: dict[str, dict] = {
             "https://docs.python.org/3/library/json.html",
         ],
     },
-    "javascript": {
-        "technology": "JavaScript",
-        "version": "Living",
-        "tier": 1,
-        "urls": [
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Closures",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Using_promises",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Modules",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Inheritance_and_the_prototype_chain",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/async_function",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object",
-            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/this",
-        ],
-    },
     "typescript": {
         "technology": "TypeScript",
         "version": "6.0",
@@ -121,37 +112,6 @@ APPROVED_SOURCES: dict[str, dict] = {
             "https://www.typescriptlang.org/docs/handbook/utility-types.html",
             "https://www.typescriptlang.org/docs/handbook/2/modules.html",
             "https://www.typescriptlang.org/tsconfig/",
-        ],
-    },
-    "html": {
-        "technology": "HTML",
-        "version": "Living",
-        "tier": 1,
-        "urls": [
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/div",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/span",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/form",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/input",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Global_attributes",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Guides/Constraint_validation",
-            "https://developer.mozilla.org/en-US/docs/Web/HTML/Guides/Responsive_images",
-        ],
-    },
-    "css": {
-        "technology": "CSS",
-        "version": "Living",
-        "tier": 1,
-        "urls": [
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Box_model/Introduction",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Flexible_box_layout/Basic_concepts",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Grid_layout/Basic_concepts",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascade/Specificity",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascade/Introduction",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/display",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/position",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Selectors/:has",
-            "https://developer.mozilla.org/en-US/docs/Web/CSS/How_to/Layout_cookbook/Center_an_element",
         ],
     },
     "express": {
@@ -201,23 +161,6 @@ APPROVED_SOURCES: dict[str, dict] = {
             "https://www.postgresql.org/docs/current/errcodes-appendix.html",
         ],
     },
-    "git": {
-        "technology": "Git",
-        "version": "2.98.0",
-        "tier": 1,
-        "urls": [
-            "https://git-scm.com/docs/git-init",
-            "https://git-scm.com/docs/git-branch",
-            "https://git-scm.com/docs/git-switch",
-            "https://git-scm.com/docs/git-restore",
-            "https://git-scm.com/docs/git-merge",
-            "https://git-scm.com/docs/git-rebase",
-            "https://git-scm.com/docs/git-reset",
-            "https://git-scm.com/docs/git-reflog",
-            "https://git-scm.com/docs/git-log",
-            "https://git-scm.com/docs/git-config",
-        ],
-    },
     "rest_apis": {
         "technology": "REST APIs",
         "version": "RFC 9110 / Living",
@@ -230,6 +173,23 @@ APPROVED_SOURCES: dict[str, dict] = {
             "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching",
             "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication",
             "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers",
+        ],
+    },
+    "redis": {
+        "technology": "Redis",
+        "version": "latest",
+        "tier": 1,
+        "urls": [
+            "https://redis.io/docs/latest/develop/data-types/streams/",
+            "https://redis.io/docs/latest/develop/pubsub/",
+        ],
+    },
+    "system_design": {
+        "technology": "System Design",
+        "version": "latest",
+        "tier": 2,
+        "urls": [
+            "https://github.com/donnemartin/system-design-primer",
         ],
     },
 }
@@ -459,7 +419,7 @@ def build_dry_run_chunks(
         tech_records: list[ChunkedRecord] = []
 
         for url in spec["urls"]:
-            resp = requests.get(url, timeout=20)
+            resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
             resp.raise_for_status()
             if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
                 resp.encoding = "utf-8"
@@ -508,8 +468,15 @@ def upload_chunks_to_qdrant(
     records: list[ChunkedRecord],
     collection_name: str = COLLECTION_NAME,
     batch_size: int = 64,
+    reset: bool = False,
 ) -> int:
     """Upsert chunked records with deterministic IDs into the target Qdrant collection."""
+    if reset:
+        client, _ = get_qdrant_client()
+        existing = [c.name for c in client.get_collections().collections]
+        if collection_name in existing:
+            client.delete_collection(collection_name=collection_name)
+
     vector_store = init_vector_store(collection_name=collection_name)
     total = 0
     for i in range(0, len(records), batch_size):
@@ -527,6 +494,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Chunk approved official docs (dry-run by default).")
     parser.add_argument("--upload", action="store_true", help="Upload chunks to Qdrant.")
+    parser.add_argument("--reset", action="store_true", help="Delete and recreate collection before upload.")
     parser.add_argument("--samples", type=int, default=10, help="Number of sample chunks to display.")
     args = parser.parse_args()
 
@@ -534,5 +502,5 @@ if __name__ == "__main__":
     print("=== DRY RUN SUMMARY ===")
     print(json.dumps(summary, indent=2))
     if args.upload:
-        uploaded = upload_chunks_to_qdrant(chunks)
+        uploaded = upload_chunks_to_qdrant(chunks, reset=args.reset)
         print(f"Uploaded {uploaded} chunks to {COLLECTION_NAME}.")

@@ -36,7 +36,7 @@ load_dotenv()
 
 app = FastAPI(
     title="Enterprise Developer Chatbot API",
-    description="Full-Stack Documentation Engine & Developer Assistant",
+    description="Backend & System-Design Documentation Engine & Developer Assistant",
     version="2.0.0"
 )
 
@@ -85,19 +85,18 @@ def get_status():
         "fast_path_routing": FAST_PATH_ROUTING,
         "collection": COLLECTION_NAME,
         "catalog": [
-            "React",
+            "Go",
+            "Java & Spring Boot",
+            "Python",
             "FastAPI",
             "Pydantic",
-            "Python",
-            "JavaScript",
             "TypeScript",
-            "HTML",
-            "CSS",
-            "Express",
             "Node.js",
+            "Express",
             "PostgreSQL",
-            "Git",
+            "Redis",
             "REST APIs",
+            "System Design",
         ],
     }
 

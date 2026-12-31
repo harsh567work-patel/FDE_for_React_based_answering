@@ -172,14 +172,15 @@ def test_chunk_html_strips_sphinx_and_mdn_toc_sidebars():
     assert "outer scope" in recs[0].document.page_content
 
 
-def test_approved_sources_cover_all_13_official_technologies():
+def test_approved_sources_cover_all_backend_and_system_design_sources():
     from knowledge_base.official_loader import APPROVED_SOURCES
 
     expected = {
-        "react", "fastapi", "pydantic", "python", "javascript", "typescript",
-        "html", "css", "express", "nodejs", "postgresql", "git", "rest_apis",
+        "go", "java", "fastapi", "pydantic", "python", "typescript",
+        "express", "nodejs", "postgresql", "rest_apis", "redis", "system_design",
     }
     assert set(APPROVED_SOURCES.keys()) == expected
+    assert sum(len(spec["urls"]) for spec in APPROVED_SOURCES.values()) == 88
 
 
 def test_clean_answer_strips_oai_markers_and_adds_sources():
@@ -191,10 +192,10 @@ def test_clean_answer_strips_oai_markers_and_adds_sources():
     assert "https://react.dev/reference/react/useMemo" in cleaned
 
 
-def test_kb_prompts_reflect_official_react_fastapi_pydantic_sources():
+def test_kb_prompts_reflect_official_backend_and_system_design_sources():
     for prompt in (main._KB_ANS,):
         sys_msg = prompt.messages[0].prompt.template
-        assert "19.3" in sys_msg
+        assert "Go 1.24" in sys_msg
         assert "0.168.5" in sys_msg
         assert "2.14.4" in sys_msg
         assert "PostgreSQL 19.0" in sys_msg

@@ -3,7 +3,8 @@
 import re
 
 PINNED_VERSIONS: dict[str, str] = {
-    "react": "19.3",
+    "go": "1.24",
+    "java": "21",
     "fastapi": "0.168.5",
     "pydantic": "2.14.4",
     "python": "3.15.3",
@@ -11,27 +12,24 @@ PINNED_VERSIONS: dict[str, str] = {
     "express": "5.3.0",
     "nodejs": "26.15.1",
     "postgresql": "19.0",
-    "git": "2.98.0",
-    "javascript": "es2026",
-    "html": "living",
-    "css": "living",
     "rest": "rfc9110",
+    "redis": "latest",
+    "system_design": "latest",
 }
 
 _TECH_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("react", ("react", "usememo", "usecallback", "useeffect", "usestate", "useref", "usereducer", "usecontext", "useactionstate", "useformstatus", "jsx", "tsx", "suspense", "fibernode")),
+    ("go", ("go", "golang", "goroutine", "goroutines", "net/http", "database/sql", "sync.mutex", "waitgroup", "context.withtimeout")),
+    ("java", ("java", "spring", "spring boot", "spring security", "virtual threads", "actuator", "servlet")),
     ("fastapi", ("fastapi", "apirouter", "depends", "httpexception", "backgroundtasks", "streamingresponse", "lifespan", "starlette", "uvicorn")),
     ("pydantic", ("pydantic", "basemodel", "field_validator", "model_validator", "typeadapter")),
     ("python", ("python", "asyncio", "taskgroup", "asynccontextmanager", "cpython", "pytest", "pip")),
     ("typescript", ("typescript", "tsconfig", "interface", "keyof")),
-    ("javascript", ("javascript", "ecmascript", "promise", "closure")),
     ("express", ("express", "expressjs", "router")),
-    ("nodejs", ("node.js", "nodejs", "node", "npm")),
-    ("postgresql", ("postgresql", "postgres", "psql", "mvcc", "btree", "gin")),
-    ("git", ("git", "rebase", "cherry-pick", "worktree")),
-    ("html", ("html", "div", "span")),
-    ("css", ("css", "flexbox", "grid")),
+    ("nodejs", ("node.js", "nodejs", "node", "npm", "event loop")),
+    ("postgresql", ("postgresql", "postgres", "psql", "mvcc", "btree", "gin", "vacuum")),
     ("rest", ("rest api", "http", "cors", "status code")),
+    ("redis", ("redis", "pubsub", "redis streams", "consumer group")),
+    ("system_design", ("system design", "sharding", "consistent hashing", "load balancer", "cap theorem", "cache-aside", "write-through", "write-back", "rate limiter", "replication lag")),
 )
 
 # Cache bucketed strictly by (language_key, version_key) -> list of entries
@@ -62,9 +60,9 @@ def _detect_lang_and_version(question: str, kb_context: str = "") -> tuple[str, 
         techs = [t for t in PINNED_VERSIONS if main._contains_term(kl, t)]
     lang_key = "+".join(sorted(dict.fromkeys(techs))) if techs else "general"
 
-    # Extract explicit version from question (e.g. "React 18", "Python 3.12", "Pydantic v1", "Express 5")
+    # Extract explicit version from question (e.g. "Go 1.24", "Java 21", "Python 3.12", "Pydantic v1", "Express 5")
     ver_matches = re.findall(
-        r"\b(?:react|fastapi|pydantic|python|typescript|express|node(?:\.js|js)?|postgres(?:ql)?|git)\s+v?(\d+(?:\.\d+){0,2})\b",
+        r"\b(?:go|java|spring(?:\s+boot)?|fastapi|pydantic|python|typescript|express|node(?:\.js|js)?|postgres(?:ql)?|redis)\s+v?(\d+(?:\.\d+){0,2})\b",
         ql,
     )
     if not ver_matches:
