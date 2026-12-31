@@ -136,6 +136,9 @@ def stream_ask(question: str, use_cache: bool = True) -> Iterator[tuple[str, obj
             "ctx": followup_ctx,
         })
         followup_ans = main._clean_answer(web_raw, [p["url"] for p in web_only_sup])
+        grounded, _ = main._fast_path_answer_grounded(followup_ans, followup_ctx)
+        if not grounded:
+            followup_ans = "I couldn't find this in the official docs."
         followup_parts.append(followup_ans)
         yield ("token", followup_ans)
 

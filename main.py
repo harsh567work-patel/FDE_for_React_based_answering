@@ -166,7 +166,7 @@ load_dotenv()
 
 FAST_MODEL   = os.getenv("FAST_MODEL",   "qwen/qwen3.8-27b")
 POWER_MODEL  = os.getenv("POWER_MODEL",  "openai/gpt-oss-120b")
-FAST_PATH_ROUTING = os.getenv("FAST_PATH_ROUTING", "true").strip().lower() in {"1", "true", "yes", "on"}
+FAST_PATH_ROUTING = os.getenv("FAST_PATH_ROUTING", "false").strip().lower() in {"1", "true", "yes", "on"}
 ENABLE_ANSWER_CACHE = os.getenv("ENABLE_ANSWER_CACHE", "true").strip().lower() in {"1", "true", "yes", "on"}
 DEEP_PATH_TIMEOUT_S = float(os.getenv("DEEP_PATH_TIMEOUT_S", "15.0"))
 
@@ -180,8 +180,8 @@ MAX_CHUNK_CTX     = 820            # per-chunk body cap so later sources aren't 
 MAX_WEB_CHUNK_CTX = 1400           # per-web-snippet cap so intro headers don't clip key sentences
 
 ALLOWED_DOMAINS = (
-    "React, FastAPI, Pydantic, Python, JavaScript, TypeScript, HTML, CSS, "
-    "Express, Node.js, PostgreSQL, Git, and REST APIs"
+    "Go, Java & Spring Boot, Python, FastAPI, Pydantic, TypeScript, "
+    "Node.js, Express, PostgreSQL, Redis, REST APIs, and System Design"
 )
 
 # ━━━━━━━━━━━━━━━━━━━━━━━  STATE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━

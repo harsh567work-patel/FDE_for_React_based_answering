@@ -11,28 +11,33 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_tavily import TavilySearch
 
 OFFICIAL_DOMAINS = [
-    "react.dev",
+    "go.dev",
+    "pkg.go.dev",
+    "docs.oracle.com",
+    "docs.spring.io",
     "fastapi.tiangolo.com",
     "pydantic.dev",
     "docs.pydantic.dev",
     "docs.python.org",
     "peps.python.org",
     "developer.mozilla.org",
-    "tc39.es",
     "typescriptlang.org",
     "www.typescriptlang.org",
-    "html.spec.whatwg.org",
-    "drafts.csswg.org",
     "expressjs.com",
     "nodejs.org",
     "postgresql.org",
     "www.postgresql.org",
-    "git-scm.com",
     "httpwg.org",
     "rfc-editor.org",
     "www.rfc-editor.org",
+    "redis.io",
+    # Allowed solely for Tavily official fallback when structuring backend-frontend integration answers:
+    "react.dev",
 ]
 _OFFICIAL_DOMAIN_SET = frozenset(OFFICIAL_DOMAINS)
+_APPROVED_DOC_PREFIXES = (
+    "https://github.com/donnemartin/system-design-primer",
+)
 
 
 def _parse_nested_json(text: str) -> dict | None:
@@ -114,10 +119,12 @@ def _verify_quote_in_chunk(
 
 
 def _is_official_url(url: str) -> bool:
-    """Return True only when url hostname belongs strictly to _OFFICIAL_DOMAIN_SET."""
+    """Return True only when url belongs to _OFFICIAL_DOMAIN_SET or an exact approved reference URL."""
     clean = (url or "").strip()
     if not clean:
         return False
+    if any(clean.startswith(prefix) for prefix in _APPROVED_DOC_PREFIXES):
+        return True
     host = re.sub(r"^https?://", "", clean).split("/")[0].split(":")[0].lower()
     if host not in _OFFICIAL_DOMAIN_SET:
         return False
@@ -162,6 +169,7 @@ _SUFFICIENCY_ANS = ChatPromptTemplate.from_messages([
     ("system",
      "You are a concise enterprise documentation assistant.\n"
      "• Answer ONLY the Supported Parts strictly from the Verified Context below. Cite every used URL verbatim under **Sources**.\n"
+     "• Keep answers strictly anchored to backend engineering; any frontend integration detail from Tavily may only be used to structure the client boundary of the backend answer.\n"
      "• For EVERY item in Unsupported Parts, state literally: \"I couldn't find this in the official docs\".\n"
      "• STRICT CODE & VALUE GROUNDING: NEVER write a fenced code block unless its pattern and arguments appear in Verified Context, and NEVER invent or extrapolate function parameters, keyword arguments, default values, literal numbers, regexes/patterns, or route paths not literally present in Verified Context. If Context names options conceptually without showing a code snippet, state only what Context shows.\n"
      "• Do NOT fill gaps from model memory, do NOT speculate, and write plain prose without 【...】 markers.\n"
@@ -473,6 +481,15 @@ def sufficiency_answer_node(state: dict[str, Any]) -> dict:
         "ctx": verified_ctx,
     })
     ans = main._clean_answer(raw, [p["url"] for p in supported])
+
+    # Strict post-generation grade check: refuse immediately without automated retries if code/values aren't in verified_ctx
+    grounded, _ = main._fast_path_answer_grounded(ans, verified_ctx)
+    if not grounded:
+        return {
+            "answer": "I couldn't find this in the official docs.",
+            "source": "sufficiency_refusal",
+            "route_tier": state.get("route_tier", "deep"),
+        }
 
     if unanswered and ("couldn't find this in the official docs" not in ans.lower() or timed_out):
         refusal_lines = _format_unanswered_lines(unanswered, timed_out)

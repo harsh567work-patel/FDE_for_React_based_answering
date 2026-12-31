@@ -13,12 +13,12 @@ def _make_kb_docs():
     return [
         (
             Document(
-                page_content="## useMemo\n\nuseMemo is a React Hook that lets you cache the result of a calculation between re-renders.",
+                page_content="## Depends\n\nDepends declares shared FastAPI dependencies so endpoints reuse database sessions and auth logic cleanly.",
                 metadata={
-                    "technology": "React",
-                    "version": "19.3",
-                    "url": "https://react.dev/reference/react/useMemo",
-                    "section": "useMemo",
+                    "technology": "FastAPI",
+                    "version": "0.168.5",
+                    "url": "https://fastapi.tiangolo.com/tutorial/dependencies/",
+                    "section": "Depends",
                     "tier": 1,
                 },
             ),
@@ -26,12 +26,12 @@ def _make_kb_docs():
         ),
         (
             Document(
-                page_content="## useCallback\n\nuseCallback caches a function definition between re-renders.",
+                page_content="## BackgroundTasks\n\nBackgroundTasks runs non-blocking work after returning an HTTP response in FastAPI.",
                 metadata={
-                    "technology": "React",
-                    "version": "19.3",
-                    "url": "https://react.dev/reference/react/useCallback",
-                    "section": "useCallback",
+                    "technology": "FastAPI",
+                    "version": "0.168.5",
+                    "url": "https://fastapi.tiangolo.com/tutorial/background-tasks/",
+                    "section": "BackgroundTasks",
                     "tier": 1,
                 },
             ),
@@ -88,14 +88,14 @@ def test_sufficiency_all_supported_skips_tavily_and_cites_urls(monkeypatch):
             return json.dumps({
                 "parts": [
                     {
-                        "part": "What does useMemo cache?",
+                        "part": "What does Depends do?",
                         "chunk": 1,
-                        "quote": "cache the result of a calculation between re-renders",
+                        "quote": "Depends declares shared FastAPI dependencies so endpoints reuse database sessions",
                     },
                     {
-                        "part": "What does useCallback cache?",
+                        "part": "What does BackgroundTasks do?",
                         "chunk": 2,
-                        "quote": "useCallback caches a function definition between re-renders.",
+                        "quote": "BackgroundTasks runs non-blocking work after returning an HTTP response in FastAPI.",
                     },
                 ]
             })
@@ -105,21 +105,21 @@ def test_sufficiency_all_supported_skips_tavily_and_cites_urls(monkeypatch):
     def _power():
         return RunnableLambda(
             lambda _: (
-                "useMemo caches a calculation result and useCallback caches a function.\n\n"
+                "Depends shares dependencies and BackgroundTasks runs work after the response.\n\n"
                 "**Sources**\n"
-                "- https://react.dev/reference/react/useMemo\n"
-                "- https://react.dev/reference/react/useCallback"
+                "- https://fastapi.tiangolo.com/tutorial/dependencies/\n"
+                "- https://fastapi.tiangolo.com/tutorial/background-tasks/"
             )
         )
 
     monkeypatch.setattr(main, "fast_llm", _fast)
     monkeypatch.setattr(main, "power_llm", _power)
 
-    res = main.build_pipeline().invoke({"question": "Compare useMemo and useCallback"})
+    res = main.build_pipeline().invoke({"question": "Compare Depends and BackgroundTasks"})
     assert tavily_called is False
     assert res["source"] == "knowledge_base"
-    assert "https://react.dev/reference/react/useMemo" in res["answer"]
-    assert "https://react.dev/reference/react/useCallback" in res["answer"]
+    assert "https://fastapi.tiangolo.com/tutorial/dependencies/" in res["answer"]
+    assert "https://fastapi.tiangolo.com/tutorial/background-tasks/" in res["answer"]
 
 
 def test_sufficiency_partly_supported_searches_official_web_and_answers(monkeypatch):
@@ -133,8 +133,8 @@ def test_sufficiency_partly_supported_searches_official_web_and_answers(monkeypa
             return {
                 "results": [
                     {
-                        "url": "https://react.dev/reference/rules/rules-of-hooks",
-                        "content": "Don't call Hooks inside loops, conditions, or nested functions.",
+                        "url": "https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/",
+                        "content": "FastAPI cleans up dependencies with yield after sending the response.",
                     }
                 ]
             }
@@ -150,21 +150,21 @@ def test_sufficiency_partly_supported_searches_official_web_and_answers(monkeypa
                 return json.dumps({
                     "parts": [
                         {
-                            "part": "Can Hooks be called in loops?",
+                            "part": "When does yield dependency cleanup run?",
                             "chunk": 1,
-                            "quote": "Don't call Hooks inside loops, conditions, or nested functions.",
+                            "quote": "FastAPI cleans up dependencies with yield after sending the response.",
                         }
                     ]
                 })
             return json.dumps({
                 "parts": [
                     {
-                        "part": "What does useMemo cache?",
+                        "part": "What does Depends do?",
                         "chunk": 1,
-                        "quote": "cache the result of a calculation",
+                        "quote": "Depends declares shared FastAPI dependencies",
                     },
                     {
-                        "part": "Can Hooks be called in loops?",
+                        "part": "When does yield dependency cleanup run?",
                         "chunk": None,
                         "quote": None,
                     },
@@ -176,21 +176,21 @@ def test_sufficiency_partly_supported_searches_official_web_and_answers(monkeypa
     def _power():
         return RunnableLambda(
             lambda _: (
-                "useMemo caches calculation results, and Hooks must not be called in loops.\n\n"
+                "Depends shares dependencies, and yield dependencies clean up after the response.\n\n"
                 "**Sources**\n"
-                "- https://react.dev/reference/react/useMemo\n"
-                "- https://react.dev/reference/rules/rules-of-hooks"
+                "- https://fastapi.tiangolo.com/tutorial/dependencies/\n"
+                "- https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/"
             )
         )
 
     monkeypatch.setattr(main, "fast_llm", _fast)
     monkeypatch.setattr(main, "power_llm", _power)
 
-    res = main.build_pipeline().invoke({"question": "What does useMemo cache and can Hooks be called in loops?"})
-    assert searched_queries == ["Can Hooks be called in loops?"]
+    res = main.build_pipeline().invoke({"question": "What does Depends do and when does yield dependency cleanup run?"})
+    assert searched_queries == ["When does yield dependency cleanup run?"]
     assert res["source"] == "kb_and_web"
-    assert "https://react.dev/reference/react/useMemo" in res["answer"]
-    assert "https://react.dev/reference/rules/rules-of-hooks" in res["answer"]
+    assert "https://fastapi.tiangolo.com/tutorial/dependencies/" in res["answer"]
+    assert "https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/" in res["answer"]
 
 
 def test_sufficiency_partly_supported_refuses_unverified_part(monkeypatch):
@@ -209,8 +209,8 @@ def test_sufficiency_partly_supported_refuses_unverified_part(monkeypatch):
                 return "relevant"
             return json.dumps({
                 "parts": [
-                    {"part": "What is useMemo?", "chunk": 1, "quote": "cache the result of a calculation"},
-                    {"part": "Internal Fiber memory layout?", "chunk": None, "quote": None},
+                    {"part": "What is Depends?", "chunk": 1, "quote": "Depends declares shared FastAPI dependencies"},
+                    {"part": "Internal Starlette C-extension layout?", "chunk": None, "quote": None},
                 ]
             })
 
@@ -221,13 +221,13 @@ def test_sufficiency_partly_supported_refuses_unverified_part(monkeypatch):
         main,
         "power_llm",
         lambda: RunnableLambda(
-            lambda _: "useMemo caches calculation results.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+            lambda _: "Depends declares shared dependencies.\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"
         ),
     )
 
-    res = main.build_pipeline().invoke({"question": "What is useMemo and what is Fiber memory layout?"})
+    res = main.build_pipeline().invoke({"question": "What is Depends and what is internal Starlette C-extension layout?"})
     assert res["source"] == "partial_sufficiency"
-    assert "https://react.dev/reference/react/useMemo" in res["answer"]
+    assert "https://fastapi.tiangolo.com/tutorial/dependencies/" in res["answer"]
     assert "I couldn't find this in the official docs" in res["answer"]
 
 
@@ -255,7 +255,7 @@ def test_sufficiency_nothing_supported_refuses_without_power_llm(monkeypatch):
     monkeypatch.setattr(main, "fast_llm", _fast)
     monkeypatch.setattr(main, "power_llm", _forbid_power)
 
-    res = main.build_pipeline().invoke({"question": "Explain React internal undocumented scheduler queue"})
+    res = main.build_pipeline().invoke({"question": "Explain FastAPI internal undocumented scheduler queue"})
     assert res["source"] == "sufficiency_refusal"
     assert res["answer"] == "I couldn't find this in the official docs."
 
@@ -277,9 +277,9 @@ def test_sufficiency_made_up_quote_rejected_by_verifier(monkeypatch):
             return json.dumps({
                 "parts": [
                     {
-                        "part": "Does useMemo persist across browser reloads?",
+                        "part": "Does Depends persist across server restarts?",
                         "chunk": 1,
-                        "quote": "useMemo automatically persists values in localStorage forever.",
+                        "quote": "Depends automatically persists state in Redis forever.",
                     }
                 ]
             })
@@ -289,7 +289,7 @@ def test_sufficiency_made_up_quote_rejected_by_verifier(monkeypatch):
     monkeypatch.setattr(main, "fast_llm", _fast)
     monkeypatch.setattr(main, "power_llm", lambda: RunnableLambda(lambda _: "SHOULD NOT RUN"))
 
-    res = main.build_pipeline().invoke({"question": "Does useMemo persist across browser reloads?"})
+    res = main.build_pipeline().invoke({"question": "Does Depends persist across server restarts?"})
     assert res["source"] == "sufficiency_refusal"
     assert res["answer"] == "I couldn't find this in the official docs."
 
@@ -316,9 +316,9 @@ def test_sufficiency_invalid_json_treated_as_unanswered(monkeypatch):
     monkeypatch.setattr(main, "fast_llm", _fast)
     monkeypatch.setattr(main, "power_llm", lambda: RunnableLambda(lambda _: "SHOULD NOT RUN"))
 
-    res = main.build_pipeline().invoke({"question": "What does useMemo do?"})
+    res = main.build_pipeline().invoke({"question": "What does Depends do?"})
     assert res["source"] == "sufficiency_refusal"
-    assert res["unanswered_parts"] == ["What does useMemo do?"]
+    assert res["unanswered_parts"] == ["What does Depends do?"]
     assert res["answer"] == "I couldn't find this in the official docs."
 
 
@@ -333,10 +333,10 @@ def test_fast_path_skips_grader_for_simple_well_covered_query(monkeypatch):
     monkeypatch.setattr(
         main,
         "power_llm",
-        lambda: RunnableLambda(lambda _: "Fast path answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
+        lambda: RunnableLambda(lambda _: "Fast path answer.\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"),
     )
 
-    res = main.build_pipeline().invoke({"question": "What is useMemo?"})
+    res = main.build_pipeline().invoke({"question": "What is Depends?"})
     assert res["route_tier"] == "fast"
     assert res["source"] == "knowledge_base"
     assert "Fast path answer." in res["answer"]
@@ -361,7 +361,7 @@ def test_parallel_official_search_runs_subqueries_concurrently(monkeypatch):
             return {
                 "results": [
                     {
-                        "url": f"https://react.dev/reference/{query.split()[0].lower()}",
+                        "url": f"https://go.dev/doc/{query.split()[0].lower()}",
                         "content": f"Official docs for {query}",
                     }
                 ]
@@ -371,7 +371,7 @@ def test_parallel_official_search_runs_subqueries_concurrently(monkeypatch):
     monkeypatch.setattr(main, "DEEP_PATH_TIMEOUT_S", 5.0)
     res = main.official_tavily_search_node({
         "question": "Part A and Part B",
-        "unanswered_parts": ["Hooks rules", "Server Actions"],
+        "unanswered_parts": ["Goroutines guide", "Context package"],
         "deep_deadline": time.monotonic() + 5.0,
     })
     assert max_active == 2
@@ -387,7 +387,7 @@ def test_deep_path_timeout_returns_verified_kb_part_and_marks_unverified(monkeyp
     class _HangingTavily:
         def invoke(self, query):
             time.sleep(0.6)
-            return {"results": [{"url": "https://react.dev/late", "content": "Late answer"}]}
+            return {"results": [{"url": "https://fastapi.tiangolo.com/late", "content": "Late answer"}]}
 
     monkeypatch.setattr(main, "official_tavily_tool", lambda: _HangingTavily())
 
@@ -395,7 +395,7 @@ def test_deep_path_timeout_returns_verified_kb_part_and_marks_unverified(monkeyp
         def _call(prompt_val):
             return json.dumps({
                 "parts": [
-                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"},
+                    {"part": "What does Depends do?", "chunk": 1, "quote": "Depends declares shared FastAPI dependencies"},
                     {"part": "Undocumented cancellation edge case?", "chunk": None, "quote": None},
                 ]
             })
@@ -406,10 +406,10 @@ def test_deep_path_timeout_returns_verified_kb_part_and_marks_unverified(monkeyp
     monkeypatch.setattr(
         main,
         "power_llm",
-        lambda: RunnableLambda(lambda _: "useMemo caches calculation results.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
+        lambda: RunnableLambda(lambda _: "Depends declares shared dependencies.\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"),
     )
 
-    res = main.build_pipeline().invoke({"question": "What does useMemo cache and what is the cancellation edge case?"})
+    res = main.build_pipeline().invoke({"question": "What does Depends do and what is the cancellation edge case?"})
     assert res["source"] == "partial_sufficiency"
     assert res["timed_out_parts"] == ["Undocumented cancellation edge case?"]
     assert "timed out" in res["answer"].lower()
@@ -420,23 +420,23 @@ def test_answer_cache_keyed_by_language_and_version():
     main.clear_answer_cache()
     try:
         main.store_cached_answer(
-            "What does useMemo cache in React?",
+            "How do goroutines work in Go?",
             {
-                "answer": "React 19.3 useMemo answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo",
+                "answer": "Go 1.24 goroutines answer.\n\n**Sources**\n- https://go.dev/doc/effective_go",
                 "source": "knowledge_base",
-                "kb_context": "[KB Source 1] React v19.3",
+                "kb_context": "[KB Source 1] Go v1.24",
                 "unanswered_parts": [],
                 "timed_out_parts": [],
             },
         )
         # Same language + default version hits cache
-        hit = main.lookup_cached_answer("What does useMemo cache in React?")
+        hit = main.lookup_cached_answer("How do goroutines work in Go?")
         assert hit is not None
         assert hit["cache_hit"] is True
-        assert "React 19.3" in hit["answer"]
+        assert "Go 1.24" in hit["answer"]
 
-        # Different explicit version must NOT reuse React 19.3 entry
-        assert main.lookup_cached_answer("What does useMemo cache in React 18?") is None
+        # Different explicit version must NOT reuse Go 1.24 entry
+        assert main.lookup_cached_answer("How do goroutines work in Go 1.20?") is None
         # Different language must NOT collide
         assert main.lookup_cached_answer("What does lru_cache cache in Python?") is None
     finally:
@@ -457,8 +457,8 @@ def test_stream_ask_emits_partial_kb_before_external_search(monkeypatch):
             return {
                 "results": [
                     {
-                        "url": "https://react.dev/reference/rules/rules-of-hooks",
-                        "content": "Don't call Hooks inside loops or conditions.",
+                        "url": "https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/",
+                        "content": "FastAPI cleans up dependencies with yield after sending the response.",
                     }
                 ]
             }
@@ -472,16 +472,16 @@ def test_stream_ask_emits_partial_kb_before_external_search(monkeypatch):
                 return json.dumps({
                     "parts": [
                         {
-                            "part": "Can Hooks run inside loops?",
+                            "part": "When does yield cleanup run?",
                             "chunk": 1,
-                            "quote": "Don't call Hooks inside loops or conditions.",
+                            "quote": "FastAPI cleans up dependencies with yield after sending the response.",
                         }
                     ]
                 })
             return json.dumps({
                 "parts": [
-                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"},
-                    {"part": "Can Hooks run inside loops?", "chunk": None, "quote": None},
+                    {"part": "What does Depends do?", "chunk": 1, "quote": "Depends declares shared FastAPI dependencies"},
+                    {"part": "When does yield cleanup run?", "chunk": None, "quote": None},
                 ]
             })
 
@@ -491,11 +491,11 @@ def test_stream_ask_emits_partial_kb_before_external_search(monkeypatch):
     monkeypatch.setattr(
         main,
         "power_llm",
-        lambda: RunnableLambda(lambda _: "Verified response.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"),
+        lambda: RunnableLambda(lambda _: "Verified response.\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"),
     )
 
     try:
-        for ev in main.stream_ask("What does useMemo cache and can Hooks run inside loops?", use_cache=False):
+        for ev in main.stream_ask("What does Depends do and when does yield cleanup run?", use_cache=False):
             events.append(ev)
 
         token_stream = [p for k, p in events if k == "token"]
@@ -537,8 +537,8 @@ def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
             return {
                 "results": [
                     {
-                        "url": "https://react.dev/reference/eslint-plugin-react-hooks/lints/rules-of-hooks",
-                        "content": "React relies on Hook call order to preserve state between renders.",
+                        "url": "https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/",
+                        "content": "FastAPI cleans up dependencies with yield after sending the response.",
                     }
                 ]
             }
@@ -552,16 +552,16 @@ def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
                 return json.dumps({
                     "parts": [
                         {
-                            "part": "Why must Hooks not run in loops?",
+                            "part": "Why use yield dependencies?",
                             "chunk": 1,
-                            "quote": "React relies on Hook call order to preserve state between renders.",
+                            "quote": "FastAPI cleans up dependencies with yield after sending the response.",
                         }
                     ]
                 })
             return json.dumps({
                 "parts": [
-                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"},
-                    {"part": "Why must Hooks not run in loops?", "chunk": None, "quote": None},
+                    {"part": "What does Depends do?", "chunk": 1, "quote": "Depends declares shared FastAPI dependencies"},
+                    {"part": "Why use yield dependencies?", "chunk": None, "quote": None},
                 ]
             })
 
@@ -572,7 +572,7 @@ def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
     def _power():
         def _call(prompt_val):
             captured_prompts.append(prompt_val.to_string())
-            return "Scoped chunk answer.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+            return "Scoped chunk answer.\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"
 
         return RunnableLambda(_call)
 
@@ -580,13 +580,13 @@ def test_stream_ask_followup_excludes_already_answered_kb_blocks(monkeypatch):
     monkeypatch.setattr(main, "power_llm", _power)
 
     try:
-        list(main.stream_ask("What does useMemo cache and why must Hooks not run in loops?", use_cache=False))
+        list(main.stream_ask("What does Depends do and why use yield dependencies?", use_cache=False))
         assert len(captured_prompts) == 2
         early_prompt, followup_prompt = captured_prompts
         assert "[KB Source 1]" in early_prompt
         assert "[Web Source 1]" in followup_prompt
         assert "[KB Source 1]" not in followup_prompt
-        assert "What does useMemo cache?" in followup_prompt.split("Verified Context:")[0]
+        assert "What does Depends do?" in followup_prompt.split("Verified Context:")[0]
     finally:
         main.clear_answer_cache()
 
@@ -605,7 +605,7 @@ def test_fast_path_unretrieved_code_escalates_to_deep_path(monkeypatch):
         def _call(prompt_val):
             return json.dumps({
                 "parts": [
-                    {"part": "What does useMemo cache?", "chunk": 1, "quote": "cache the result of a calculation"}
+                    {"part": "What does Depends do?", "chunk": 1, "quote": "Depends declares shared FastAPI dependencies"}
                 ]
             })
 
@@ -621,44 +621,44 @@ def test_fast_path_unretrieved_code_escalates_to_deep_path(monkeypatch):
                 # Fast path invents unretrieved parameter, route, and helper symbol
                 return (
                     '```python\n@app.get("/users/{username}")\ndef read_user(x: str = Path(..., min_length=3)):\n'
-                    "    return FakeHelper(x)\n```\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+                    "    return FakeHelper(x)\n```\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"
                 )
-            return "useMemo caches calculation results.\n\n**Sources**\n- https://react.dev/reference/react/useMemo"
+            return "Depends declares shared FastAPI dependencies.\n\n**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"
 
         return RunnableLambda(_call)
 
     monkeypatch.setattr(main, "fast_llm", _fast)
     monkeypatch.setattr(main, "power_llm", _power)
 
-    res = main.build_pipeline().invoke({"question": "What does useMemo cache?"})
+    res = main.build_pipeline().invoke({"question": "What does Depends do?"})
     assert power_calls == 2
     assert res["route_tier"] == "deep"
     assert "FakeHelper" not in res["answer"]
 
-    events = list(main.stream_ask("What does useMemo cache?", use_cache=False))
+    events = list(main.stream_ask("What does Depends do?", use_cache=False))
     statuses = [p for k, p in events if k == "status"]
     assert any("switching to Deep Path" in str(s) for s in statuses)
 
 
 def test_official_web_preserves_explanation_past_820_chars_without_loosening_quotes(monkeypatch):
-    long_content = ("Intro nav header. " * 48) + "Put both tasks state and dispatch into context to avoid prop drilling."
+    long_content = ("Intro nav header. " * 48) + "Each goroutine runs concurrently on a lightweight thread."
 
     class _FakeTavily:
         def invoke(self, query):
             return {
                 "results": [
-                    {"url": "https://react.dev/learn/scaling-up-with-reducer-and-context", "content": long_content}
+                    {"url": "https://go.dev/doc/effective_go", "content": long_content}
                 ]
             }
 
     monkeypatch.setattr(main, "official_tavily_tool", lambda: _FakeTavily())
     res = main.official_tavily_search_node({
-        "question": "When combine useReducer with useContext?",
-        "unanswered_parts": ["When combine useReducer with useContext?"],
+        "question": "How do goroutines run in Go?",
+        "unanswered_parts": ["How do goroutines run in Go?"],
     })
     chunks = main._extract_numbered_chunks(res["web_context"], "Web Source")
     assert main._verify_quote_in_chunk(
-        "Put both tasks state and dispatch into context to avoid prop drilling.", 1, chunks
+        "Each goroutine runs concurrently on a lightweight thread.", 1, chunks
     )
     assert main._verify_quote_in_chunk("paraphrased ungrounded claim", 1, chunks) is False
     assert "instead of" in main._KB_SUFFICIENCY_PROMPT.messages[0].prompt.template
@@ -753,13 +753,13 @@ def test_normal_short_questions_still_pass_guardrail(monkeypatch):
         lambda: RunnableLambda(lambda _: (_ for _ in ()).throw(AssertionError("clear short queries skip LLM"))),
     )
     for q in [
-        "What is a div?",
-        "What is a closure?",
+        "How does net/http work in Go?",
+        "How does Virtual Threads work in Java?",
         "How does CORS work?",
-        "What is useMemo?",
+        "What is consistent hashing in system design?",
         "How does Depends work?",
-        "What is git rebase?",
-        "How do Promises work?",
+        "How does Redis Pub/Sub work?",
+        "How does Node.js event loop work?",
         "What is a primary key?",
     ]:
         res = main.guardrail_node({"question": q})
@@ -791,3 +791,94 @@ def test_sufficiency_is_only_pipeline_and_filters_non_official_domains(monkeypat
         "unanswered_parts": ["How do controllers work?"],
     })
     assert web_res["web_context"] == ""
+
+
+def test_tavily_allows_official_frontend_integration_doc_for_accepted_backend_query(monkeypatch):
+    class _FakeIntegrationTavily:
+        def invoke(self, query):
+            return {
+                "results": [
+                    {
+                        "url": "https://react.dev/reference/react/useActionState",
+                        "content": "useActionState submits form actions to a backend endpoint.",
+                    },
+                    {
+                        "url": "https://random-blog.example.com/cors",
+                        "content": "Unofficial blog post.",
+                    },
+                ]
+            }
+
+    monkeypatch.setattr(main, "official_tavily_tool", lambda max_results=3: _FakeIntegrationTavily())
+    web_res = main.official_tavily_search_node({
+        "question": "How does FastAPI CORS work with React form actions?",
+        "unanswered_parts": ["How does React form action submit to backend?"],
+    })
+    assert "https://react.dev/reference/react/useActionState" in web_res["web_context"]
+    assert "random-blog.example.com" not in web_res["web_context"]
+
+
+def test_strict_grading_refuses_ungrounded_generated_code_without_retrying(monkeypatch):
+    monkeypatch.setattr(main, "vs", lambda: _FakeVS(_make_kb_docs()[:1]))
+
+    def _forbid_tavily():
+        raise AssertionError("Tavily should not be called when KB part passed quote grading")
+
+    monkeypatch.setattr(main, "official_tavily_tool", _forbid_tavily)
+
+    def _fast():
+        return RunnableLambda(
+            lambda _: json.dumps({
+                "parts": [
+                    {
+                        "part": "What does Depends do?",
+                        "chunk": 1,
+                        "quote": "Depends declares shared FastAPI dependencies",
+                    }
+                ]
+            })
+        )
+
+    power_calls = 0
+
+    def _power():
+        def _call(_prompt_val):
+            nonlocal power_calls
+            power_calls += 1
+            return (
+                '```python\n@app.get("/fabricated-route")\n'
+                "def fake_ep(secret_flag: int = 999):\n    return InventedHelper(secret_flag)\n```\n\n"
+                "**Sources**\n- https://fastapi.tiangolo.com/tutorial/dependencies/"
+            )
+
+        return RunnableLambda(_call)
+
+    monkeypatch.setattr(main, "fast_llm", _fast)
+    monkeypatch.setattr(main, "power_llm", _power)
+
+    res = main.build_pipeline().invoke({"question": "What does Depends do?"})
+    assert power_calls == 1
+    assert res["source"] == "sufficiency_refusal"
+    assert res["answer"] == "I couldn't find this in the official docs."
+
+
+def test_steam_xbox_controller_blocked_while_kb_controller_stays_in_backend_clusters(monkeypatch):
+    monkeypatch.setattr(main, "fast_llm", lambda: RunnableLambda(lambda _: (_ for _ in ()).throw(RuntimeError("offline"))))
+
+    for ood in [
+        "How do I connect my Xbox controller to Steam?",
+        "My gamepad joystick is drifting on Steam",
+    ]:
+        blocked = main.guardrail_node({"question": ood})
+        assert blocked["is_relevant"] is False
+        assert blocked["source"] == "guardrail"
+
+    in_kb = main.guardrail_node({"question": "How does AbortController work in Node.js HTTP requests?"})
+    assert in_kb == {"is_relevant": True}
+
+    clarify = main.guardrail_node({"question": "How should I structure a controller?"})
+    assert clarify["is_relevant"] is False
+    assert clarify["source"] == "clarification"
+    assert "steam" not in clarify["answer"].lower()
+    assert "xbox" not in clarify["answer"].lower()
+    assert "Spring Boot" in clarify["answer"] or "Express" in clarify["answer"]

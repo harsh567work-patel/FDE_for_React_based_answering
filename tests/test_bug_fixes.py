@@ -16,13 +16,13 @@ def _failing_llm():
     return RunnableLambda(_raise)
 
 
-def test_guardrail_fallback_allows_javascript_and_trust_in_react(monkeypatch):
+def test_guardrail_fallback_allows_backend_and_trust_in_go(monkeypatch):
     monkeypatch.setattr(main, "fast_llm", _failing_llm)
 
-    js_result = main.guardrail_node({"question": "How do closures work in JavaScript?"})
-    assert js_result == {"is_relevant": True}
+    go_result = main.guardrail_node({"question": "How do goroutines work in Go?"})
+    assert go_result == {"is_relevant": True}
 
-    trust_result = main.guardrail_node({"question": "Why should I trust React hooks?"})
+    trust_result = main.guardrail_node({"question": "Why should I trust FastAPI Depends?"})
     assert trust_result == {"is_relevant": True}
 
 
@@ -30,13 +30,24 @@ def test_guardrail_fallback_blocks_unsupported_languages(monkeypatch):
     monkeypatch.setattr(main, "fast_llm", _failing_llm)
 
     for query in [
-        "How do I write a class in Java?",
+        "How do hooks work in React?",
+        "How do I center a div in CSS?",
         "Explain ownership in Rust",
         "How do pointers work in C++?",
     ]:
         res = main.guardrail_node({"question": query})
         assert res["is_relevant"] is False
         assert res["source"] == "guardrail"
+
+
+def test_guardrail_allows_backend_frontend_integration_query(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "fast_llm",
+        lambda: RunnableLambda(lambda _: "relevant"),
+    )
+    res = main.guardrail_node({"question": "How do I configure FastAPI CORS middleware for a React client?"})
+    assert res == {"is_relevant": True}
 
 
 def test_dockerignore_excludes_secrets_and_local_stores():
